@@ -6,7 +6,7 @@ from midiuser_ui import Ui_MainWindow
 from midisettings_ui import Ui_Form as Ui_SettingsForm
 from roomform_ui import Ui_roomwindow
 from roomsettings_ui import Ui_roomSettingsWindow
-from routingmanager_ui import Ui_routingDialog
+from midiportmanager_ui import Ui_midiPortManagerDialog
 from PyQt5.QtWidgets import QDialog, QComboBox, QSpinBox
 import mido
 import time
@@ -19,7 +19,11 @@ import csv
 from datetime import datetime
 from qasync import QEventLoop
 #from aiortc import RTCPeerConnection, RTCConfiguration, RTCIceServer, RTCSessionDescription
-from username import Ui_Form as Ui_UsernameForm
+from username_ui import Ui_Form as Ui_UsernameForm
+from piano_widget import PianoWidget
+from userrow_ui import Ui_UserRow
+from createloopback_ui import Ui_CreateLoopbackDialog
+from logsettings_ui import Ui_LogSettingsDialog
 
 # WebRTC signaling server
 SIGNALING_SERVER = "ws://155.207.200.166:8080/ws"  # change to your VPS
@@ -488,26 +492,6 @@ class UsernameDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.ui = Ui_UsernameForm()
         self.ui.setupUi(self)
-        # --- responsive layout με άνετα μεγέθη ---
-        self.ui.label.setAlignment(QtCore.Qt.AlignCenter)
-
-        # μεγαλύτερο ύψος στα widgets ώστε να μην "κόβονται"
-        self.ui.usernameLine.setMinimumHeight(32)
-        self.ui.continueButton.setMinimumHeight(34)
-        self.ui.continueButton.setMinimumWidth(100)
-
-        layout = QtWidgets.QVBoxLayout()
-        layout.setContentsMargins(30, 25, 30, 25)
-        layout.setSpacing(15)
-        layout.addWidget(self.ui.label)
-        layout.addWidget(self.ui.usernameLine)
-        layout.addWidget(self.ui.continueButton, alignment=QtCore.Qt.AlignCenter)
-
-        self.setLayout(layout)
-
-        # άνετο αρχικό μέγεθος ώστε όλα να φαίνονται σωστά
-        self.resize(340, 180)
-        self.setMinimumSize(300, 160)
         self.username = None
 
         self.ui.continueButton.clicked.connect(self.on_continue)
@@ -522,114 +506,14 @@ class UsernameDialog(QtWidgets.QDialog):
 
         self.username = text
         self.accept()
-class PianoWidget(QtWidgets.QWidget):
-    """
-    A two-octave piano: properly overlapped black keys above white keys.
-    - No labels on keys
-    - Only local key presses highlight (remote notes do NOT)
-    - Calls a provided send_midi(note, velocity) callback
-    """
-    WHITE_ORDER = [0, 2, 4, 5, 7, 9, 11]          # C D E F G A B
-    BLACK_MAP   = {0:1, 1:3, 3:6, 4:8, 5:10}      # which white-index has a black key after it (no sharps after E/B)
 
-    def __init__(self, parent=None, start_note=60, white_keys=21, on_send_midi=None):
+class UserRow(QtWidgets.QWidget):
+    """Γραμμή χρήστη στο δωμάτιο (όνομα, Assign Leader, Kick, μπάρα velocity). Το layout είναι στο userrow.ui."""
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.start_note = start_note          # C4 by default
-        self.white_keys = white_keys          # 14 white keys = two octaves
-        self.on_send_midi = on_send_midi      # callback(room.send_midi)
+        self.ui = Ui_UserRow()
+        self.ui.setupUi(self)
 
-        # key geometry
-        self.WHITE_W, self.WHITE_H = 32, 150
-        self.BLACK_W, self.BLACK_H = 20, 95
-        self.setFixedSize(self.white_keys * self.WHITE_W, self.WHITE_H)
-
-        # containers
-        self.white_btns = {}   # note -> QPushButton
-        self.black_btns = {}   # note -> QPushButton
-        self._active = set()   # (channel, note) που κρατιούνται αυτή τη στιγμή (από MIDI συσκευές/αρχεία)
-
-        # No layout: absolute positioning to overlap blacks over whites
-        # ---- place white keys ----
-        for i in range(self.white_keys):
-            octave   = i // 7
-            w_index  = i % 7
-            midi     = self.start_note + self.WHITE_ORDER[w_index] + 12 * octave
-
-            btn = QtWidgets.QPushButton("", self)
-            btn.setGeometry(i * self.WHITE_W, 0, self.WHITE_W, self.WHITE_H)
-            btn.setFocusPolicy(QtCore.Qt.NoFocus)
-            btn.setStyleSheet("background:#fff; border:1px solid #000;")
-            btn.pressed.connect(lambda n=midi: self._local_press(n))
-            btn.released.connect(lambda n=midi: self._local_release(n))
-            self.white_btns[midi] = btn
-
-        # ---- place black keys (between whites, except after E/B) ----
-        for i in range(self.white_keys):
-            w_index = i % 7
-            if w_index in self.BLACK_MAP:
-                octave = i // 7
-                midi   = self.start_note + self.BLACK_MAP[w_index] + 12 * octave
-
-                # center black over gap between white i and i+1
-                x = i * self.WHITE_W + (self.WHITE_W - self.BLACK_W // 2)
-                btn = QtWidgets.QPushButton("", self)
-                btn.setGeometry(x, 0, self.BLACK_W, self.BLACK_H)
-                btn.raise_()
-                btn.setFocusPolicy(QtCore.Qt.NoFocus)
-                btn.setStyleSheet("background:#000; border:1px solid #333;")
-                btn.pressed.connect(lambda n=midi: self._local_press(n))
-                btn.released.connect(lambda n=midi: self._local_release(n))
-                self.black_btns[midi] = btn
-
-    # ---- local press/release: send MIDI + highlight locally only ----
-    def _local_press(self, note):
-        if callable(self.on_send_midi):
-            self.on_send_midi(note, 100)
-        self._highlight(note, True)
-
-    def _local_release(self, note):
-        if callable(self.on_send_midi):
-            self.on_send_midi(note, 0)
-        self._highlight(note, False)
-
-    def note_event(self, channel, note, on):
-        """Ανάβει/σβήνει ένα πλήκτρο με βάση τα ΕΝΕΡΓΑ (κανάλι, νότα): το πλήκτρο μένει αναμμένο
-        όσο κρατιέται σε οποιοδήποτε κανάλι και σβήνει όταν δεν κρατιέται πουθενά."""
-        if note is None:
-            return
-        if on:
-            self._active.add((channel, note))
-        else:
-            self._active.discard((channel, note))
-        self._highlight(note, any(n == note for (_, n) in self._active))
-
-    def clear_channel(self, channel):
-        """All Notes Off / All Sound Off ενός καναλιού (CC 123 / 120)."""
-        for (ch, n) in [x for x in self._active if x[0] == channel]:
-            self._active.discard((ch, n))
-            self._highlight(n, any(nn == n for (_, nn) in self._active))
-
-    def clear_all(self):
-        """Σβήνει όλα τα πλήκτρα (Leave, Mute, κλείσιμο)."""
-        notes = {n for (_, n) in self._active}
-        self._active.clear()
-        for n in notes:
-            self._highlight(n, False)
-
-    def _highlight(self, note, on):
-        # set color back based on key type
-        if note in self.white_btns:
-            btn = self.white_btns[note]
-            if on:
-                btn.setStyleSheet("background: #ffea75; border:2px solid #d9a400;")  # yellow
-            else:
-                btn.setStyleSheet("background:#fff; border:1px solid #000;")
-        elif note in self.black_btns:
-            btn = self.black_btns[note]
-            if on:
-                btn.setStyleSheet("background: #555; border:2px solid #333;")        # lighter when pressed
-            else:
-                btn.setStyleSheet("background:#000; border:1px solid #333;")
 
 class RoomWindow(QWidget):
     def __init__(self, main_app, room_name="lobby", is_creator=False):
@@ -646,25 +530,8 @@ class RoomWindow(QWidget):
         self.is_creator = is_creator
         self.ui = Ui_roomwindow()
         self.ui.setupUi(self)
-        # ξεκλείδωμα μεγέθους — επιτρέπει resize και maximize
-        self.setMinimumSize(800, 600)
-        self.setMaximumSize(16777215, 16777215)
-        # άφησε το piano scroll area να επεκτείνεται οριζόντια
-        self.ui.pianoScrollArea.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding,
-            QtWidgets.QSizePolicy.Fixed
-        )
-        self.ui.pianoScrollArea.setMaximumSize(16777215, 300)
-
-        # το log area να παίρνει τον περισσότερο κάθετο χώρο
-        self.ui.logArea.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding,
-            QtWidgets.QSizePolicy.Expanding
-        )
-        self.ui.bpmSpinBox.setSuffix(" BPM")
         self.ui.StartButton.clicked.connect(self.start_recording)
         self.ui.StopButton.clicked.connect(self.stop_recording)
-        self.ui.StopButton.setEnabled(False)
         self.ui.startMetronomeButton.clicked.connect(self.start_metronome_clicked)
         self.ui.stopMetronomeButton.clicked.connect(self.stop_metronome_clicked)
         self.ui.applyBpmButton.clicked.connect(self.apply_bpm_clicked)
@@ -697,7 +564,6 @@ class RoomWindow(QWidget):
         self.user_name_labels = {}      # username -> QLabel (για την ένδειξη "(leader)")
         self.user_ips = {}              # username -> IP όπως τη βλέπει ο server
         self._logged_ips = set()        # χρήστες των οποίων η IP έχει ήδη γραφτεί στο log
-        self._make_users_layout_horizontal()
         self.user_velocity_bars = {}
         self.user_latency_labels = {}
         self.velocity_reset_timers = {}  # username -> QTimer
@@ -707,11 +573,8 @@ class RoomWindow(QWidget):
         self.last_seq_from_peer = {}
         self.add_user_ui(self.main_app.username)  # show myself
         self.ui.muteButton.clicked.connect(self.toggle_local_mute)
-        self.ui.routingmanagerButton.clicked.connect(self.open_routing_manager)
-        # κουμπί για Log Settings
-        self.logSettingsButton = QtWidgets.QPushButton("Log Settings", self)
-        self.ui.horizontalLayout.addWidget(self.logSettingsButton)
-        self.logSettingsButton.clicked.connect(self.open_log_settings)
+        self.ui.portManagerButton.clicked.connect(self.open_port_manager)
+        self.ui.logSettingsButton.clicked.connect(self.open_log_settings)
         self._init_buffer_controls()
         # WebRTC objects
         self.offer_sent = False
@@ -892,11 +755,11 @@ class RoomWindow(QWidget):
         idx = abs(hash(key_str)) % len(pool)
         return pool[idx]
 
-    def open_routing_manager(self):
-        dlg = RoutingManager(self.main_app)
-        self.main_app.routing_manager_dialog = dlg
+    def open_port_manager(self):
+        dlg = MidiPortManager(self.main_app)
+        self.main_app.port_manager_dialog = dlg
         dlg.exec_()
-        self.main_app.routing_manager_dialog = None
+        self.main_app.port_manager_dialog = None
 
     def scan_new_midi_inputs(self):
         import mido
@@ -944,8 +807,8 @@ class RoomWindow(QWidget):
                 # ειδοποίηση επανασύνδεσης στο UI log
                 self.log_manager.log("DEVICE", f"✅ MIDI device reconnected: {dev_name} — ready to use")
                 # ενημέρωσε τον πίνακα αν είναι ανοιχτός
-                if getattr(self.main_app, "routing_manager_dialog", None):
-                    self.main_app.routing_manager_dialog.refresh_table()
+                if getattr(self.main_app, "port_manager_dialog", None):
+                    self.main_app.port_manager_dialog.refresh_table()
 
                 # announce updated stream list to peers
                 self.send_streams_announce()
@@ -1009,8 +872,8 @@ class RoomWindow(QWidget):
             self.log_manager.log("DEVICE", f"✅ MIDI device reconnected: {dev_name} — ready to use")
             print(f"✅ Reopened {dev_name} as {stream_id}")
 
-            if getattr(self.main_app, "routing_manager_dialog", None):
-                self.main_app.routing_manager_dialog.refresh_table()
+            if getattr(self.main_app, "port_manager_dialog", None):
+                self.main_app.port_manager_dialog.refresh_table()
 
             self.send_streams_announce()
 
@@ -1108,22 +971,6 @@ class RoomWindow(QWidget):
                 except Exception:
                     pass
         event.accept()
-
-    def _make_users_layout_horizontal(self):
-        """Οι χρήστες του δωματίου μπαίνουν ο ένας δίπλα στον άλλον (όχι κάτω από τον άλλον)."""
-        try:
-            parent_layout = self.ui.verticalLayout_3
-            old = self.ui.uservelocityLayout
-            new = QtWidgets.QHBoxLayout()
-            new.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
-            idx = parent_layout.indexOf(old)
-            parent_layout.removeItem(old)
-            parent_layout.insertLayout(max(idx, 0), new)
-            old.deleteLater()
-            self.ui.uservelocityLayout = new
-            self.ui.scrollArea.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
-        except Exception as e:
-            print(f"⚠️ Could not make users layout horizontal: {e}")
 
     def _auto_start_room_log(self):
         """Προεπιλογή: το log του δωματίου αποθηκεύεται σε CSV στον φάκελο όπου τρέχει η εφαρμογή.
@@ -1292,8 +1139,8 @@ class RoomWindow(QWidget):
                     self.failed_inputs.discard(lost_dev.lower())
                     print(f"🔌 Συσκευή αποσυνδέθηκε: {lost_dev} — αναμένουμε επανασύνδεση")
                     self.log_manager.log("DEVICE",f"⚠️ MIDI device disconnected: {lost_dev} — waiting for reconnect...")
-                    if getattr(self.main_app, "routing_manager_dialog", None):
-                        self.main_app.routing_manager_dialog.refresh_table()
+                    if getattr(self.main_app, "port_manager_dialog", None):
+                        self.main_app.port_manager_dialog.refresh_table()
                     # ξεκίνα αυτόματη ασύγχρονη επαναφορά
                     QtCore.QTimer.singleShot(
                         3000, lambda d=lost_dev: self.try_reopen_device(d)
@@ -1409,11 +1256,9 @@ class RoomWindow(QWidget):
             lbl.setText(f"{user} (leader)" if (leader and user == leader) else user)
 
         for user, container in self.user_ui_elements.items():
-            # find the Assign Leader button inside this user's widget
-            btns = container.findChildren(QtWidgets.QPushButton)
-            for b in btns:
-                if b.text() in ("Assign Leader", "Kick"):
-                    b.setVisible(is_leader and user != self.main_app.username)
+            # κουμπιά Assign Leader / Kick της γραμμής του χρήστη
+            for b in (container.ui.assignLeaderButton, container.ui.kickButton):
+                b.setVisible(is_leader and user != self.main_app.username)
         leader_controls_enabled = is_leader
         self.ui.bpmSpinBox.setEnabled(leader_controls_enabled)
         self.ui.applyBpmButton.setEnabled(leader_controls_enabled)
@@ -1487,8 +1332,8 @@ class RoomWindow(QWidget):
                     app.stream_portname[key] = name
                     print(f"🔒 Opened port for {key}: {name}")
 
-                if getattr(app, "routing_manager_dialog", None):
-                    app.routing_manager_dialog.refresh_table()
+                if getattr(app, "port_manager_dialog", None):
+                    app.port_manager_dialog.refresh_table()
                 return
 
             # --- Handle ping/pong control ---
@@ -1672,33 +1517,24 @@ class RoomWindow(QWidget):
         self.adaptive_buffer = ADAPTIVE_BUFFER
         self._extra_last_ts = time.perf_counter()
 
-        self.bufferLabel = QtWidgets.QLabel(f"Buffer: {BUFFER_MS} ms", self)
-        self.bufferLabel.setMinimumWidth(110)
-        self.bufferSlider = QtWidgets.QSlider(QtCore.Qt.Horizontal, self)
-        self.bufferSlider.setRange(BUFFER_MIN_MS, BUFFER_MAX_MS)
-        self.bufferSlider.setValue(BUFFER_MS)
-        self.bufferSlider.setFixedWidth(120)
-        self.bufferSlider.setToolTip("Βάση buffer (ms) από τη στιγμή που πατήθηκε η νότα μέχρι να παιχτεί")
-        self.adaptiveCheck = QtWidgets.QCheckBox("Adaptive", self)
-        self.adaptiveCheck.setChecked(self.adaptive_buffer)
-        self.adaptiveCheck.setToolTip("Όταν μια νότα έρθει αργά, το buffer ανεβαίνει προσωρινά και μετά επιστρέφει αργά στη βάση")
-
-        self.ui.horizontalLayout.addWidget(self.bufferLabel)
-        self.ui.horizontalLayout.addWidget(self.bufferSlider)
-        self.ui.horizontalLayout.addWidget(self.adaptiveCheck)
+        # τα widgets (label, slider, checkboxes) ορίζονται στο roomform.ui· εδώ μπαίνουν μόνο οι τιμές από τις σταθερές
+        self.ui.bufferLabel.setText(f"Buffer: {BUFFER_MS} ms")
+        self.ui.bufferSlider.setRange(BUFFER_MIN_MS, BUFFER_MAX_MS)
+        self.ui.bufferSlider.setValue(BUFFER_MS)
+        self.ui.adaptiveCheck.setChecked(self.adaptive_buffer)
+        self.ui.bufferSlider.setToolTip("Βάση buffer (ms) από τη στιγμή που πατήθηκε η νότα μέχρι να παιχτεί")
+        self.ui.adaptiveCheck.setToolTip("Όταν μια νότα έρθει αργά, το buffer ανεβαίνει προσωρινά και μετά επιστρέφει αργά στη βάση")
+        self.ui.recordCsvCheck.setToolTip("Ξεκινά/σταματά την καταγραφή μετρήσεων ανά νότα (experiment_RECEIVED/SENT_*.csv)")
 
         # Καταγραφή μετρήσεων: ένα ζευγάρι CSV (RECEIVED + SENT) ανά Start/Stop
         self.exp = ExperimentRecorder()
         self._last_arrival = time.perf_counter()
         self._last_pre_delay_s = self.buffer_base_s
         self._last_late = False
-        self.recordCsvCheck = QtWidgets.QCheckBox("Record CSV", self)
-        self.recordCsvCheck.setToolTip("Ξεκινά/σταματά την καταγραφή μετρήσεων ανά νότα (experiment_RECEIVED/SENT_*.csv)")
-        self.ui.horizontalLayout.addWidget(self.recordCsvCheck)
-        self.recordCsvCheck.toggled.connect(self._on_record_csv_toggled)
+        self.ui.recordCsvCheck.toggled.connect(self._on_record_csv_toggled)
 
-        self.bufferSlider.valueChanged.connect(self._on_buffer_slider)
-        self.adaptiveCheck.toggled.connect(self._on_adaptive_toggled)
+        self.ui.bufferSlider.valueChanged.connect(self._on_buffer_slider)
+        self.ui.adaptiveCheck.toggled.connect(self._on_adaptive_toggled)
 
         self.buffer_label_timer = QtCore.QTimer(self)
         self.buffer_label_timer.timeout.connect(self._refresh_buffer_label)
@@ -1711,10 +1547,10 @@ class RoomWindow(QWidget):
             else:
                 tag = f"fixed{int(round(self.buffer_base_s * 1000))}"
             self.exp.start(self.main_app.username, tag)
-            self.recordCsvCheck.setText("Recording...")
+            self.ui.recordCsvCheck.setText("Recording...")
         else:
             self.exp.stop()
-            self.recordCsvCheck.setText("Record CSV")
+            self.ui.recordCsvCheck.setText("Record CSV")
 
     def _on_buffer_slider(self, value):
         self.buffer_base_s = value / 1000.0
@@ -1729,7 +1565,7 @@ class RoomWindow(QWidget):
     def _refresh_buffer_label(self):
         base = int(round(self.buffer_base_s * 1000))
         extra = int(round(self.buffer_extra_s * 1000))
-        self.bufferLabel.setText(f"Buffer: {base} ms" + (f" (+{extra})" if extra > 0 else ""))
+        self.ui.bufferLabel.setText(f"Buffer: {base} ms" + (f" (+{extra})" if extra > 0 else ""))
 
     def _compute_play_time(self, sender_ts_local):
         """Υπολογίζει το play_time: βάση + επιπλέον buffer (leaky max).
@@ -1903,8 +1739,8 @@ class RoomWindow(QWidget):
                 for key in [k for k in list(self.main_app.seen_streams) if k[0] == username]:
                     self._drop_remote_stream(key)
 
-                if getattr(self.main_app, "routing_manager_dialog", None):
-                    self.main_app.routing_manager_dialog.refresh_table()
+                if getattr(self.main_app, "port_manager_dialog", None):
+                    self.main_app.port_manager_dialog.refresh_table()
 
         # 🧠 If only the room creator remains, reset WebRTC to accept new joiners
         if self.is_creator and len(users) <= 1:
@@ -1948,48 +1784,27 @@ class RoomWindow(QWidget):
         if hasattr(self, "log_manager") and username != self.main_app.username:
             self.log_manager.ensure_peer(username)
             self.log_manager.log("ROOM", f"➕ User joined: {username}")
-        container = QtWidgets.QWidget()
-        outer = QtWidgets.QVBoxLayout(container)
-
-        # --- Row 1: name + buttons (horizontal) ---
-        top_row = QtWidgets.QHBoxLayout()
-
-        name_label = QtWidgets.QLabel(username)
-        top_row.addWidget(name_label)
-        self.user_name_labels[username] = name_label
+        container = UserRow()
+        row = container.ui
+        row.nameLabel.setText(username)
+        self.user_name_labels[username] = row.nameLabel
         if self.user_ips.get(username):
-            name_label.setToolTip(f"IP: {self.user_ips[username]}")
-        container.setMinimumWidth(240)   # ώστε οι χρήστες δίπλα-δίπλα να μην στριμώχνονται
-
-        top_row.addStretch(1)
-
-        # Assign leader button (only shown to current leader, and not for self)
-        assign_btn = QtWidgets.QPushButton("Assign Leader")
-        assign_btn.setFixedHeight(22)
-        assign_btn.setVisible(False)  # will be controlled by update_leader_ui()
-        assign_btn.clicked.connect(lambda _, u=username: self.assign_leader(u))
-        top_row.addWidget(assign_btn)
-        kick_btn = QtWidgets.QPushButton("Kick")
-        kick_btn.setFixedHeight(22)
-        kick_btn.setVisible(False)  # controlled by update_leader_ui()
-        kick_btn.clicked.connect(lambda _, u=username: self.kick_user(u))
-        top_row.addWidget(kick_btn)
-
-        outer.addLayout(top_row)
-
-        # --- Row 2: velocity bar ---
-        bar = QtWidgets.QProgressBar()
-        bar.setValue(0)
-        outer.addWidget(bar)
+            row.nameLabel.setToolTip(f"IP: {self.user_ips[username]}")
+        # τα κουμπιά Assign Leader / Kick εμφανίζονται από το update_leader_ui()
+        row.assignLeaderButton.clicked.connect(lambda _, u=username: self.assign_leader(u))
+        row.kickButton.clicked.connect(lambda _, u=username: self.kick_user(u))
+        bar = row.velocityBar
 
         # --- Row 3: latency label ---
         latency_label = QtWidgets.QLabel("Latency: -- ms")
         latency_label.setStyleSheet("color: gray; font-size: 10px;")
         if username == self.main_app.username:
             latency_label.hide()
-        outer.addWidget(latency_label)
+        row.verticalLayout.addWidget(latency_label)
 
-        self.ui.uservelocityLayout.addWidget(container)
+        # ο χρήστης μπαίνει πριν από το spacer, ώστε οι χρήστες να μένουν αριστερά ο ένας δίπλα στον άλλον
+        users_layout = self.ui.uservelocityLayout
+        users_layout.insertWidget(max(users_layout.count() - 1, 0), container)
 
         # Store
         self.user_ui_elements[username] = container
@@ -2247,51 +2062,29 @@ class RoomWindow(QWidget):
             "extra": extra
         })
 
-class RoutingManager(QDialog):
+class MidiPortManager(QDialog):
     def __init__(self, main_app):
         super().__init__()
         self.main_app = main_app
         self.room_window = getattr(main_app, "room_window", None)
-        self.ui = Ui_routingDialog()
+        self.ui = Ui_midiPortManagerDialog()
         self.ui.setupUi(self)
         self.setWindowTitle("MIDI Port Manager")
-        self.resize(1000, 600)
-        self.setMinimumSize(900, 500)
         self.pending = set(getattr(main_app, "selected_inputs", []) or [])  # αλλαγές σε αναμονή
 
-        # ── Table ──
-        table = self.ui.routingTable
-        table.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding,
-            QtWidgets.QSizePolicy.Expanding
-        )
-        table.verticalHeader().setDefaultSectionSize(32)
-        table.verticalHeader().hide()
-
-        table.setColumnCount(4)
-        table.setHorizontalHeaderLabels(
-            ["Type", "User / Device", "Stream / Port", "Active"]
-        )
+        # ── Table (headers, μεγέθη γραμμών, επιλογή: στο midiportmanager.ui) ──
+        table = self.ui.portTable
         header = table.horizontalHeader()
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)  # Type
         header.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)  # User/Device (όνομα πόρτας)
         header.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)  # Stream/Port
         header.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)  # Active
 
-        table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self._sel_syncing = False
         table.itemSelectionChanged.connect(self._on_selection_changed)
 
-        # κουμπιά για τα loopback endpoints (αριστερά, πριν το spacer)
-        self.createLbButton = QtWidgets.QPushButton("Create Endpoint Pair")
-        self.deleteLbButton = QtWidgets.QPushButton("Delete Endpoint Pair")
-        self.deleteLbButton.setEnabled(False)
-        self.deleteLbButton.setToolTip("Select a 🔁 Loopback row to delete the endpoint pair")
-        self.ui.horizontalLayout.insertWidget(0, self.createLbButton)
-        self.ui.horizontalLayout.insertWidget(1, self.deleteLbButton)
-        self.createLbButton.clicked.connect(self.create_loopback)
-        self.deleteLbButton.clicked.connect(self.delete_loopback)
+        self.ui.createLbButton.clicked.connect(self.create_loopback)
+        self.ui.deleteLbButton.clicked.connect(self.delete_loopback)
 
         self.ui.okButton.clicked.connect(self.apply_changes)
         self.ui.refreshButton.clicked.connect(self.on_refresh)
@@ -2309,7 +2102,7 @@ class RoutingManager(QDialog):
 
     def refresh_table(self):
         self.room_window = getattr(self.main_app, "room_window", None)
-        table = self.ui.routingTable
+        table = self.ui.portTable
         table.setRowCount(0)  # καθάρισε πρώτα
 
         me = self.main_app.username
@@ -2446,7 +2239,7 @@ class RoutingManager(QDialog):
 
     def _selected_loopback(self):
         """Το όνομα του επιλεγμένου loopback του χρήστη, ή None."""
-        table = self.ui.routingTable
+        table = self.ui.portTable
         for idx in table.selectionModel().selectedRows():
             item = table.item(idx.row(), 1)
             lb = item.data(QtCore.Qt.UserRole + 1) if item else None
@@ -2458,7 +2251,7 @@ class RoutingManager(QDialog):
         """Όταν επιλέγεται η μία πλευρά ενός ζεύγους, επιλέγεται και η άλλη (ώστε το Delete να τα διαγράφει μαζί)."""
         if self._sel_syncing:
             return
-        table = self.ui.routingTable
+        table = self.ui.portTable
         sm = table.selectionModel()
         selected = {i.row() for i in sm.selectedRows()}
         names = set()
@@ -2480,7 +2273,7 @@ class RoutingManager(QDialog):
         self._update_delete_button()
 
     def _update_delete_button(self):
-        self.deleteLbButton.setEnabled(bool(self._selected_loopback()))
+        self.ui.deleteLbButton.setEnabled(bool(self._selected_loopback()))
 
     def create_loopback(self):
         dlg = CreateLoopbackDialog(self.main_app, self)
@@ -2570,25 +2363,17 @@ class CreateLoopbackDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.main_app = main_app
         self.created_name = None
+        self.ui = Ui_CreateLoopbackDialog()
+        self.ui.setupUi(self)
         self.setWindowTitle("Create Endpoint Pair")
-        self.setMinimumWidth(380)
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.addWidget(QtWidgets.QLabel("Name of the new endpoint pair:"))
-        self.edit = QtWidgets.QLineEdit()
-        self.edit.setMaxLength(LB_NAME_MAX)
-        self.edit.setPlaceholderText("e.g. Jam Pad")
-        lay.addWidget(self.edit)
-        hint = QtWidgets.QLabel(f"English letters, digits, space, _ and - (max {LB_NAME_MAX} characters)")
-        hint.setStyleSheet("color: gray;")
-        lay.addWidget(hint)
-        btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-        btns.accepted.connect(self._on_ok)
-        btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
-        self.edit.setFocus()
+        self.ui.nameEdit.setMaxLength(LB_NAME_MAX)
+        self.ui.hintLabel.setText(f"English letters, digits, space, _ and - (max {LB_NAME_MAX} characters)")
+        self.ui.buttonBox.accepted.connect(self._on_ok)
+        self.ui.buttonBox.rejected.connect(self.reject)
+        self.ui.nameEdit.setFocus()
 
     def _on_ok(self):
-        ok, result = self.main_app.create_user_loopback(self.edit.text())
+        ok, result = self.main_app.create_user_loopback(self.ui.nameEdit.text())
         if not ok:
             QMessageBox.warning(self, "Create Endpoint Pair", result)
             return                       # μένει ανοιχτό για διόρθωση
@@ -2603,8 +2388,9 @@ class LogSettingsDialog(QtWidgets.QDialog):
         super().__init__()
         self.room_window = room_window
         self.lm = room_window.log_manager
+        self.ui = Ui_LogSettingsDialog()
+        self.ui.setupUi(self)
         self.setWindowTitle("Log Settings")
-        self.resize(600, 500)
 
         # αντίγραφο των ρυθμίσεων: γράφεται στο LogManager μόνο με Apply / OK
         self.pending = {}
@@ -2613,37 +2399,19 @@ class LogSettingsDialog(QtWidgets.QDialog):
         for peer, route in self.lm.peer_routing.items():
             self.pending[("peer", peer)] = dict(route)
 
-        layout = QtWidgets.QVBoxLayout(self)
-
-        # Πίνακας: γραμμές = κατηγορίες, στήλες = cmd/room/file
-        self.table = QtWidgets.QTableWidget()
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["Category", "CMD", "Room Log", "Save to File"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        layout.addWidget(self.table)
+        # Πίνακας: γραμμές = κατηγορίες, στήλες = cmd/room/file (headers στο logsettings.ui)
+        self.ui.logTable.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
 
         # File controls
-        file_row = QtWidgets.QHBoxLayout()
-        self.file_btn = QtWidgets.QPushButton("Stop Saving" if self.lm.file_enabled else "Start Saving to CSV...")
-        self.file_btn.clicked.connect(self.toggle_file)
-        file_row.addWidget(self.file_btn)
         import os as _os
-        self.file_label = QtWidgets.QLabel(_os.path.basename(self.lm.file_path) if (self.lm.file_enabled and self.lm.file_path) else "(no file)")
-        file_row.addWidget(self.file_label)
-        layout.addLayout(file_row)
+        self.ui.fileButton.setText("Stop Saving" if self.lm.file_enabled else "Start Saving to CSV...")
+        self.ui.fileButton.clicked.connect(self.toggle_file)
+        self.ui.fileLabel.setText(_os.path.basename(self.lm.file_path) if (self.lm.file_enabled and self.lm.file_path) else "(no file)")
 
         # Κουμπιά κάτω δεξιά
-        btn_row = QtWidgets.QHBoxLayout()
-        btn_row.addStretch(1)
-        ok_btn = QtWidgets.QPushButton("OK")
-        apply_btn = QtWidgets.QPushButton("Apply")
-        cancel_btn = QtWidgets.QPushButton("Cancel")
-        ok_btn.clicked.connect(self.accept_changes)
-        apply_btn.clicked.connect(self.apply_changes)
-        cancel_btn.clicked.connect(self.reject)
-        for b in (ok_btn, apply_btn, cancel_btn):
-            btn_row.addWidget(b)
-        layout.addLayout(btn_row)
+        self.ui.okButton.clicked.connect(self.accept_changes)
+        self.ui.applyButton.clicked.connect(self.apply_changes)
+        self.ui.cancelButton.clicked.connect(self.reject)
         # δυναμική ενημέρωση όταν μπαίνουν/φεύγουν χρήστες
         self.peers_changed.connect(self.sync_peers)
         self.lm.peer_listener = self.peers_changed.emit
@@ -2651,17 +2419,17 @@ class LogSettingsDialog(QtWidgets.QDialog):
         self.refresh_table()
 
     def refresh_table(self):
-        self.table.setRowCount(0)
+        self.ui.logTable.setRowCount(0)
 
         for (kind, name), route in self.pending.items():
             label = name if kind == "cat" else f"PEER: {name}"
 
-            row = self.table.rowCount()
-            self.table.insertRow(row)
+            row = self.ui.logTable.rowCount()
+            self.ui.logTable.insertRow(row)
 
             item = QtWidgets.QTableWidgetItem(label)
             item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEditable)
-            self.table.setItem(row, 0, item)
+            self.ui.logTable.setItem(row, 0, item)
 
             for col, dest in enumerate(["cmd", "room", "file"], start=1):
                 chk = QtWidgets.QCheckBox()
@@ -2674,7 +2442,7 @@ class LogSettingsDialog(QtWidgets.QDialog):
                 l.addWidget(chk)
                 l.setAlignment(QtCore.Qt.AlignCenter)
                 l.setContentsMargins(0, 0, 0, 0)
-                self.table.setCellWidget(row, col, cell)
+                self.ui.logTable.setCellWidget(row, col, cell)
 
     def apply_changes(self):
         """Γράφει τις ρυθμίσεις στο LogManager και μένει στο παράθυρο."""
@@ -2690,8 +2458,8 @@ class LogSettingsDialog(QtWidgets.QDialog):
     def toggle_file(self):
         if self.lm.file_enabled:
             self.lm.stop_file()
-            self.file_btn.setText("Start Saving to CSV...")
-            self.file_label.setText("(no file)")
+            self.ui.fileButton.setText("Start Saving to CSV...")
+            self.ui.fileLabel.setText("(no file)")
         else:
             fname, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self, "Save log as CSV",
@@ -2700,8 +2468,8 @@ class LogSettingsDialog(QtWidgets.QDialog):
             )
             if fname:
                 self.lm.start_file(fname)
-                self.file_btn.setText("Stop Saving")
-                self.file_label.setText(fname.split("/")[-1])
+                self.ui.fileButton.setText("Stop Saving")
+                self.ui.fileLabel.setText(fname.split("/")[-1])
 
     def sync_peers(self):
         """Προσθέτει/αφαιρεί γραμμές peers χωρίς να χαθούν οι μη εφαρμοσμένες αλλαγές."""
@@ -2758,21 +2526,7 @@ class MidiUserApp(QMainWindow):
         import re
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self)
-        # ξεκλείδωμα μεγέθους — επιτρέπει resize και maximize
-        self.setMinimumSize(800, 600)
-        self.setMaximumSize(16777215, 16777215)
-        self._build_responsive_layout()
         self.username = ""
-        # Hide old username input widgets from the main window
-        self.ui.usernamelabel.hide()
-        self.ui.usernamelineEdit.hide()
-
-        self.username_display = QtWidgets.QLabel(self)
-        self.username_display.setObjectName("username_display")
-        self.username_display.setGeometry(QtCore.QRect(860, 32, 220, 24))
-        self.username_display.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-        self.username_display.setStyleSheet("font-weight: bold;")
-        self.username_display.setText("User: -")
         self.selected_room = "lobby"
         self.selected_inputs = []
         self.ui.joinRoomButton.clicked.connect(lambda: asyncio.create_task(self.connect_to_room()))
@@ -2802,40 +2556,6 @@ class MidiUserApp(QMainWindow):
         self.ensure_vmidi_bridge()
         self.instance_suffix = f"{os.getpid() % 100:02d}"
 
-    def _build_responsive_layout(self):
-        """Τυλίγει τα widgets του main window σε responsive layout."""
-        cw = self.ui.centralwidget
-
-        main_layout = QtWidgets.QVBoxLayout()
-        main_layout.setContentsMargins(20, 30, 20, 20)
-        main_layout.setSpacing(15)
-
-        # App name (κεντραρισμένο)
-        self.ui.appnamelabel.setAlignment(QtCore.Qt.AlignCenter)
-        main_layout.addWidget(self.ui.appnamelabel, alignment=QtCore.Qt.AlignCenter)
-
-        main_layout.addSpacing(30)
-
-        # Servers label (κεντραρισμένο)
-        self.ui.serverslabel.setAlignment(QtCore.Qt.AlignCenter)
-        main_layout.addWidget(self.ui.serverslabel, alignment=QtCore.Qt.AlignCenter)
-
-        # Server list (μεγαλώνει, κεντραρισμένη με max width)
-        self.ui.serverListWidget.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-        )
-        self.ui.serverListWidget.setMaximumWidth(900)
-        list_row = QtWidgets.QHBoxLayout()
-        list_row.addStretch(1)
-        list_row.addWidget(self.ui.serverListWidget, stretch=3)
-        list_row.addStretch(1)
-        main_layout.addLayout(list_row, stretch=1)
-
-        main_layout.addSpacing(20)
-
-        # Buttons (Create Room / Connect, κεντραρισμένα)
-        main_layout.addWidget(self.ui.layoutWidget, alignment=QtCore.Qt.AlignCenter)
-        cw.setLayout(main_layout)
     def debug_dump_midi_ports(self, label=""):
         try:
             ins = mido.get_input_names()
@@ -3059,13 +2779,8 @@ class MidiUserApp(QMainWindow):
             print("❌ Could not start midiroomsports.exe:", e)
 
     def refresh_username_label(self):
-        if hasattr(self, "username_display"):
-            self.username_display.setText(f"User: {self.username or '-'}")
+        self.ui.usernameDisplay.setText(f"User: {self.username or '-'}")
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if hasattr(self, "username_display"):
-            self.username_display.setGeometry(self.width() - 240, 32, 220, 24)
     def sanitize_vmidi_name(self, s: str, max_len: int = 31) -> str:
         s = (s or "").strip()
         s = re.sub(r"[^A-Za-z0-9_]+", "_", s)

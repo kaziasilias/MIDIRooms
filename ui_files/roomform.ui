@@ -18,18 +18,18 @@
   </property>
   <property name="minimumSize">
    <size>
-    <width>1100</width>
-    <height>750</height>
+    <width>800</width>
+    <height>600</height>
    </size>
   </property>
   <property name="maximumSize">
    <size>
-    <width>1100</width>
-    <height>900</height>
+    <width>16777215</width>
+    <height>16777215</height>
    </size>
   </property>
   <property name="windowTitle">
-   <string>Form</string>
+   <string>MIDIRooms Connections</string>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout_2">
    <item>
@@ -40,7 +40,7 @@
      <item>
       <widget class="QSpinBox" name="bpmSpinBox">
        <property name="suffix">
-        <string>BPM</string>
+        <string> BPM</string>
        </property>
        <property name="minimum">
         <number>40</number>
@@ -86,9 +86,9 @@
       </widget>
      </item>
      <item>
-      <widget class="QPushButton" name="routingmanagerButton">
+      <widget class="QPushButton" name="portManagerButton">
        <property name="text">
-        <string>Routing Manager</string>
+        <string>MIDI Port Manager</string>
        </property>
       </widget>
      </item>
@@ -96,6 +96,77 @@
       <widget class="QPushButton" name="LeaveButton">
        <property name="text">
         <string>Leave Room</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="logSettingsButton">
+       <property name="text">
+        <string>Log Settings</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="bufferLabel">
+       <property name="minimumSize">
+        <size>
+         <width>110</width>
+         <height>0</height>
+        </size>
+       </property>
+       <property name="text">
+        <string>Buffer: 40 ms</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QSlider" name="bufferSlider">
+       <property name="minimumSize">
+        <size>
+         <width>120</width>
+         <height>0</height>
+        </size>
+       </property>
+       <property name="maximumSize">
+        <size>
+         <width>120</width>
+         <height>16777215</height>
+        </size>
+       </property>
+       <property name="toolTip">
+        <string>Base buffer (ms) from the moment a note is played until it is heard</string>
+       </property>
+       <property name="maximum">
+        <number>100</number>
+       </property>
+       <property name="value">
+        <number>40</number>
+       </property>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QCheckBox" name="adaptiveCheck">
+       <property name="toolTip">
+        <string>When a note arrives late, the buffer rises temporarily and then slowly returns to the base value</string>
+       </property>
+       <property name="text">
+        <string>Adaptive</string>
+       </property>
+       <property name="checked">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QCheckBox" name="recordCsvCheck">
+       <property name="toolTip">
+        <string>Starts/stops per-note measurement recording (experiment_RECEIVED/SENT_*.csv)</string>
+       </property>
+       <property name="text">
+        <string>Record CSV</string>
        </property>
       </widget>
      </item>
@@ -123,7 +194,34 @@
       </property>
       <layout class="QVBoxLayout" name="verticalLayout_3">
        <item>
-        <layout class="QVBoxLayout" name="uservelocityLayout"/>
+        <layout class="QHBoxLayout" name="uservelocityLayout">
+         <item>
+          <spacer name="usersSpacer">
+           <property name="orientation">
+            <enum>Qt::Horizontal</enum>
+           </property>
+           <property name="sizeHint" stdset="0">
+            <size>
+             <width>40</width>
+             <height>20</height>
+            </size>
+           </property>
+          </spacer>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <spacer name="usersBottomSpacer">
+         <property name="orientation">
+          <enum>Qt::Vertical</enum>
+         </property>
+         <property name="sizeHint" stdset="0">
+          <size>
+           <width>20</width>
+           <height>40</height>
+          </size>
+         </property>
+        </spacer>
        </item>
       </layout>
      </widget>
@@ -138,6 +236,12 @@
    </item>
    <item>
     <widget class="QPlainTextEdit" name="logArea">
+     <property name="sizePolicy">
+      <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+       <horstretch>0</horstretch>
+       <verstretch>0</verstretch>
+      </sizepolicy>
+     </property>
      <property name="maximumBlockCount">
       <number>2000</number>
      </property>
@@ -155,6 +259,9 @@
       <string>GroupBox</string>
      </property>
      <widget class="QPushButton" name="StopButton">
+      <property name="enabled">
+       <bool>false</bool>
+      </property>
       <property name="geometry">
        <rect>
         <x>550</x>
@@ -185,7 +292,7 @@
    <item>
     <widget class="QScrollArea" name="pianoScrollArea">
      <property name="sizePolicy">
-      <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
+      <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
        <horstretch>0</horstretch>
        <verstretch>0</verstretch>
       </sizepolicy>
@@ -198,7 +305,7 @@
      </property>
      <property name="maximumSize">
       <size>
-       <width>1200</width>
+       <width>16777215</width>
        <height>300</height>
       </size>
      </property>

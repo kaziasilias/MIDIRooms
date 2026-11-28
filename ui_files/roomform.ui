@@ -137,7 +137,11 @@
     </widget>
    </item>
    <item>
-    <widget class="QTextEdit" name="logArea"/>
+    <widget class="QPlainTextEdit" name="logArea">
+     <property name="maximumBlockCount">
+      <number>2000</number>
+     </property>
+    </widget>
    </item>
    <item>
     <widget class="QGroupBox" name="buttonsgroupBox">

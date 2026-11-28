@@ -148,6 +148,103 @@ class StallWatchdog:
         self.mini_stats = {}      # label -> [πλήθος mini-stalls, συνολικά ms]
         self.n_mini = 0
         self._next_summary = 0.0
+        # CPU time του κύριου νήματος (μόνο Windows): ξεχωρίζει «δούλευε» από «δεν έπαιρνε CPU»
+        self._cpu_ok = False
+        self._cyc_per_ms = 0.0
+        self.cpu_acc = {"stall": [0, 0.0, 0.0], "mini": [0, 0.0, 0.0]}   # [πλήθος, ms ρολογιού, ms CPU]
+
+    # ---- CPU time του κύριου νήματος ----
+    def _cpu_init(self):
+        """Ανοίγει handle στο κύριο νήμα για QueryThreadCycleTime/GetThreadTimes. Να καλείται από το κύριο νήμα."""
+        self._cpu_ok = False
+        try:
+            import os
+            if os.name != "nt":
+                return
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenThread.restype = wintypes.HANDLE
+            k32.QueryThreadCycleTime.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_ulonglong)]
+            k32.QueryThreadCycleTime.restype = wintypes.BOOL
+            k32.GetThreadTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            k32.GetThreadTimes.restype = wintypes.BOOL
+            k32.GetCurrentThread.restype = wintypes.HANDLE
+            h = k32.OpenThread(0x0800, False, threading.get_native_id())   # THREAD_QUERY_LIMITED_INFORMATION
+            if not h:
+                return
+            self._k32, self._ct, self._h = k32, ctypes, h
+            self._cyc = ctypes.c_ulonglong()
+            self._ft = [wintypes.FILETIME() for _ in range(4)]
+            self._cpu_ok = True
+        except Exception as e:
+            print(f"⚠️ StallWatchdog: CPU time μη διαθέσιμο: {e}")
+            self._cpu_ok = False
+
+    def _cpu_sample(self):
+        """(κύκλοι CPU, ticks 100 ns) του κύριου νήματος, ή None. Καλείται μόνο από το νήμα του watchdog."""
+        if not self._cpu_ok:
+            return None
+        try:
+            ct = self._ct
+            if not self._k32.QueryThreadCycleTime(self._h, ct.byref(self._cyc)):
+                return None
+            ticks = 0
+            if self._k32.GetThreadTimes(self._h, *[ct.byref(f) for f in self._ft]):
+                ticks = sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in self._ft[2:])   # kernel + user
+            return (self._cyc.value, ticks)
+        except Exception:
+            return None
+
+    def _cpu_calibrate(self):
+        """Πόσοι κύκλοι CPU αντιστοιχούν σε 1 ms όταν ένα νήμα δουλεύει συνεχώς (μέτρηση στο νήμα του watchdog)."""
+        if not self._cpu_ok:
+            return
+        try:
+            ct, k32 = self._ct, self._k32
+            cur = k32.GetCurrentThread()
+            c = ct.c_ulonglong()
+            best = 0.0
+            for _ in range(5):                    # 5 × 20 ms· κρατιέται το καλύτερο (ο μέγιστος ρυθμός)
+                k32.QueryThreadCycleTime(cur, ct.byref(c))
+                c0, t0 = c.value, time.perf_counter()
+                while time.perf_counter() - t0 < 0.020:
+                    pass
+                k32.QueryThreadCycleTime(cur, ct.byref(c))
+                t1 = time.perf_counter()
+                best = max(best, (c.value - c0) / ((t1 - t0) * 1000.0))
+                time.sleep(0.01)
+            self._cyc_per_ms = best
+            self._write(f"# cpu_calib cycles_per_ms={best:.0f} (~{best / 1e6:.2f} GHz)")
+        except Exception:
+            self._cpu_ok = False
+
+    @staticmethod
+    def _cpu_pick(hist, t_start):
+        """Το τελευταίο δείγμα (t, κύκλοι, ticks) με t <= t_start, ή το παλαιότερο διαθέσιμο."""
+        pick = None
+        for s in hist:
+            if s[0] <= t_start:
+                pick = s
+            else:
+                break
+        return pick if pick is not None else (hist[0] if hist else None)
+
+    def _cpu_episode(self, kind, s0, s1):
+        """CPU του κύριου νήματος ανάμεσα στα δείγματα s0 και s1. Επιστρέφει (ms ρολογιού, ms CPU, ms CPU από ticks) ή None."""
+        if not self._cpu_ok or s0 is None or s1 is None or self._cyc_per_ms <= 0:
+            return None
+        wall = (s1[0] - s0[0]) * 1000.0
+        if wall <= 0:
+            return None
+        cpu = (s1[1] - s0[1]) / self._cyc_per_ms
+        cpu_t = (s1[2] - s0[2]) / 1e4
+        acc = self.cpu_acc[kind]
+        acc[0] += 1
+        acc[1] += wall
+        acc[2] += cpu
+        return wall, cpu, cpu_t
 
     def span_enter(self, label):
         if not self.enabled or threading.get_ident() != self._main_id:
@@ -196,6 +293,12 @@ class StallWatchdog:
         self._write(f"#   mini-stalls (>{self.MINI_MS:.0f} ms) total={self.n_mini}; ανά ενεργό span:")
         for tot, k, n in mrows:
             self._write(f"#     {k:<30} n={n:<5} total_ms={tot:.1f}")
+        if self._cpu_ok:
+            parts = []
+            for kind in ("stall", "mini"):
+                n, wall, cpu = self.cpu_acc[kind]
+                parts.append(f"{kind}s n={n} ρολόι={wall:.0f} ms cpu={cpu:.0f} ms ({cpu / wall * 100 if wall else 0:.0f}%)")
+            self._write("#   CPU κύριου νήματος μέσα στα stalls: " + " | ".join(parts))
 
     def start(self, username):
         """Να καλείται από το κύριο νήμα, μετά τη δημιουργία του QApplication."""
@@ -203,6 +306,7 @@ class StallWatchdog:
             return
         try:
             self._main_id = threading.get_ident()
+            self._cpu_init()
             stamp = _dt.now().strftime("%Y%m%d_%H%M%S")
             self.path = f"midirooms_stalls_{username}_{stamp}.log"
             self._f = open(self.path, "w", encoding="utf-8")
@@ -270,11 +374,19 @@ class StallWatchdog:
         in_mini = False
         mini_start = 0.0
         mini_labels = []
+        self._cpu_calibrate()
+        hist = deque(maxlen=80)              # πρόσφατα δείγματα CPU (t, κύκλοι, ticks) του κύριου νήματος, ~400 ms
+        mini_s0 = None
+        stall_s0 = None
         expected = time.perf_counter() + iv
         self._next_summary = expected + self.SUMMARY_EVERY_S
         while not self._stop:
             time.sleep(iv)
             now = time.perf_counter()
+            smp = self._cpu_sample()
+            cur_s = (now, smp[0], smp[1]) if smp else None
+            if cur_s:
+                hist.append(cur_s)
             thr_lag = max(0.0, (now - expected) * 1000.0)       # καθυστέρηση του ίδιου του watchdog νήματος
             expected = now + iv
             age = (now - self.last_beat) * 1000.0 - self.INTERVAL_MS
@@ -289,6 +401,7 @@ class StallWatchdog:
                 if not in_mini:
                     in_mini = True
                     mini_start = self.last_beat
+                    mini_s0 = self._cpu_pick(hist, mini_start)
                     mini_labels = []
                 try:
                     cur = ">".join(self._stack[-3:]) or "(event loop/Qt)"
@@ -305,11 +418,16 @@ class StallWatchdog:
                     ms = self.mini_stats.setdefault(key, [0, 0.0])
                     ms[0] += 1
                     ms[1] += dur
-                    self._write(f"MINI t={mini_start:.6f} {dur:.1f} ms thr_lag={thr_lag:.1f} active={' | '.join(mini_labels)}")
+                    cpu_txt = ""
+                    ep = self._cpu_episode("mini", mini_s0, cur_s)
+                    if ep:
+                        cpu_txt = f" cpu={ep[1]:.1f}ms({ep[1] / ep[0] * 100:.0f}%)"
+                    self._write(f"MINI t={mini_start:.6f} {dur:.1f} ms thr_lag={thr_lag:.1f}{cpu_txt} active={' | '.join(mini_labels)}")
             if age > self.STALL_MS:
                 if not in_stall:
                     in_stall = True
                     stall_start = self.last_beat
+                    stall_s0 = self._cpu_pick(hist, stall_start)
                     thr_max = 0.0
                     next_dump = self.DUMP_MS
                     stacks = []
@@ -323,9 +441,13 @@ class StallWatchdog:
                 self._last_stall_ms = dur
                 self._last_stall_end = now
                 self.n_stalls += 1
+                cpu_txt = ""
+                ep = self._cpu_episode("stall", stall_s0, cur_s)
+                if ep:
+                    cpu_txt = f" cpu={ep[1]:.1f} ms ({ep[1] / ep[0] * 100:.0f}%) cpu_ticks={ep[2]:.1f} ms"
                 self._write(f"[{_dt.now().strftime('%H:%M:%S.%f')[:-3]}] STALL {dur:.1f} ms "
                             f"(perf_counter {stall_start:.6f} -> {self.last_beat:.6f}) "
-                            f"watchdog_thread_lag_max={thr_max:.1f} ms")
+                            f"watchdog_thread_lag_max={thr_max:.1f} ms{cpu_txt}")
                 for a, st in stacks:
                     self._write(f"    stack @ +{a:.0f} ms:")
                     for l in st:
@@ -562,8 +684,7 @@ class LogManager:
             area = self.room_window.ui.logArea
             area.setUpdatesEnabled(False)
             try:
-                for m in batch:
-                    area.append(m)
+                area.appendPlainText("\n".join(batch))     # μία κλήση για όλο το batch (QPlainTextEdit, όριο 2000 γραμμών)
             finally:
                 area.setUpdatesEnabled(True)
         except Exception:
@@ -576,7 +697,7 @@ class LogManager:
         except Exception:
             on_main = True
         if not on_main:
-            self.room_window.ui.logArea.append(message)   # όπως πριν (σπάνιο)
+            self.room_window.ui.logArea.appendPlainText(message)   # όπως πριν (σπάνιο)
             return
         self._ui_pending.append(message)
         if not self._ui_flush_scheduled:

@@ -203,7 +203,7 @@ class LogManager:
         # 2) room log (UI)
         if route.get("room", False):
             try:
-                self.room_window.ui.logArea.append(message)
+                self.room_window.ui.logArea.appendPlainText(message)
             except Exception:
                 pass
 

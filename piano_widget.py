@@ -29,6 +29,14 @@ class PianoWidget(QtWidgets.QWidget):
         self.black_btns = {}   # note -> QPushButton
         self._active = set()   # (channel, note) που κρατιούνται αυτή τη στιγμή (από MIDI συσκευές/αρχεία)
 
+        # Το setStyleSheet κοστίζει (ξαναϋπολογισμός στυλ). Γι' αυτό οι αλλαγές χρώματος μαζεύονται και
+        # εφαρμόζονται όλες μαζί ανά REFRESH_MS, μόνο για τα πλήκτρα που άλλαξαν κατάσταση.
+        self._want = {}        # note -> True/False (επιθυμητή κατάσταση)
+        self._shown = {}       # note -> True/False (κατάσταση που έχει ήδη εφαρμοστεί)
+        self._refresh_timer = QtCore.QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._apply_highlights)
+
         # No layout: absolute positioning to overlap blacks over whites
         # ---- place white keys ----
         for i in range(self.white_keys):
@@ -97,17 +105,26 @@ class PianoWidget(QtWidgets.QWidget):
         for n in notes:
             self._highlight(n, False)
 
+    REFRESH_MS = 20
+
     def _highlight(self, note, on):
-        # set color back based on key type
-        if note in self.white_btns:
-            btn = self.white_btns[note]
-            if on:
-                btn.setStyleSheet("background: #ffea75; border:2px solid #d9a400;")  # yellow
-            else:
-                btn.setStyleSheet("background:#fff; border:1px solid #000;")
-        elif note in self.black_btns:
-            btn = self.black_btns[note]
-            if on:
-                btn.setStyleSheet("background: #555; border:2px solid #333;")        # lighter when pressed
-            else:
-                btn.setStyleSheet("background:#000; border:1px solid #333;")
+        if note not in self.white_btns and note not in self.black_btns:
+            return
+        self._want[note] = bool(on)
+        if not self._refresh_timer.isActive():
+            self._refresh_timer.start(self.REFRESH_MS)
+
+    def _apply_highlights(self):
+        want, self._want = self._want, {}
+        for note, on in want.items():
+            if self._shown.get(note, False) == on:
+                continue                      # ήδη στη σωστή κατάσταση: καμία δουλειά
+            self._shown[note] = on
+            if note in self.white_btns:
+                self.white_btns[note].setStyleSheet(
+                    "background: #ffea75; border:2px solid #d9a400;" if on          # yellow
+                    else "background:#fff; border:1px solid #000;")
+            elif note in self.black_btns:
+                self.black_btns[note].setStyleSheet(
+                    "background: #555; border:2px solid #333;" if on                # lighter when pressed
+                    else "background:#000; border:1px solid #333;")

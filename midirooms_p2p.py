@@ -579,6 +579,14 @@ class ExperimentRecorder:
       offset_src       : p2p (offset από το link με τον αποστολέα) / server (offset από τον server) / none
       peer_offset_ms   : offset peer − εγώ (ms) που χρησιμοποιήθηκε όταν offset_src = p2p
       loop_lag_ms      : πόση ώρα (ms) το κύριο νήμα δεν είχε τρέξει τον σφυγμό του StallWatchdog τη στιγμή του event
+
+    Στήλες SENT (όλες οι ώρες perf_counter του αποστολέα):
+      send_ts_s : πότε χτίστηκε το event (timestamp που πάει στον παραλήπτη)
+      input_ts  : πότε το κύριο νήμα πήρε τη νότα από την ουρά του port
+      cb_ts     : πότε έφτασε η νότα από το rtmidi (callback στο νήμα του rtmidi) = "πάτησα το πλήκτρο"
+      done_ts   : πότε επέστρεψε η αποστολή (dispatch_midi_event) στο κύριο νήμα
+      => αναμονή για το κύριο νήμα = input_ts - cb_ts · χτίσιμο event = send_ts_s - input_ts ·
+         αποστολή = done_ts - send_ts_s · πλήκτρο -> αποστολή = done_ts - cb_ts
     """
     RECV_COLS = ["seq", "user", "stream", "type", "ch", "note", "vel",
                  "arrival_s", "sender_ts_s", "transit_est_ms",
@@ -586,7 +594,7 @@ class ExperimentRecorder:
                  "play_time_s", "played_s", "lateness_ms", "send_ms", "eff_delay_ms",
                  "adaptive", "server_offset_ms", "server_jitter_ms", "status", "via",
                  "offset_src", "peer_offset_ms", "loop_lag_ms", "bridge_q"]
-    SENT_COLS = ["seq", "stream", "type", "ch", "note", "vel", "send_ts_s", "input_ts"]
+    SENT_COLS = ["seq", "stream", "type", "ch", "note", "vel", "send_ts_s", "input_ts", "cb_ts", "done_ts"]
 
     def __init__(self):
         self.active = False
@@ -625,12 +633,14 @@ class ExperimentRecorder:
         print(f"📝 Experiment CSV closed: {self.n_recv} received, {self.n_sent} sent")
         self._rf = self._sf = self._rw = self._sw = None
 
-    def log_sent(self, seq, stream, msg_type, ch, note, vel, send_ts, input_ts=None):
+    def log_sent(self, seq, stream, msg_type, ch, note, vel, send_ts, input_ts=None, cb_ts=None, done_ts=None):
         if not self.active:
             return
         try:
             _BgWriter.get().row(self._sf, self._sw, [seq, stream, msg_type, ch, note, vel,
-                                                     f"{send_ts:.6f}", "" if input_ts is None else input_ts])
+                                                     f"{send_ts:.6f}", "" if input_ts is None else input_ts,
+                                                     "" if cb_ts is None else f"{cb_ts:.6f}",
+                                                     "" if done_ts is None else f"{done_ts:.6f}"])
             self.n_sent += 1
         except Exception:
             pass
@@ -678,10 +688,20 @@ class LogManager:
 
     UI_FLUSH_MS = 100
 
+    UI_FLUSH_MAX_LINES = 20     # γραμμές ανά flush: κρατά κάθε flush σύντομο (πριν: όλο το batch μαζί, έως ~25 ms)
+    UI_FLUSH_GAP_MS = 15        # αν περισσεύουν γραμμές, το επόμενο κομμάτι μετά από τόσο
+    UI_BACKLOG_MAX = 1000       # πάνω από τόσες γραμμές σε αναμονή: κρατιούνται οι τελευταίες (το log κρατά 2000 έτσι κι αλλιώς)
+
     @spanned("ui_log_flush")
     def flush_ui(self):
         self._ui_flush_scheduled = False
-        batch, self._ui_pending = self._ui_pending, []
+        pend = self._ui_pending
+        if len(pend) > self.UI_BACKLOG_MAX:
+            del pend[:len(pend) - self.UI_BACKLOG_MAX]
+        batch, self._ui_pending = pend[:self.UI_FLUSH_MAX_LINES], pend[self.UI_FLUSH_MAX_LINES:]
+        if self._ui_pending and not self._ui_flush_scheduled:
+            self._ui_flush_scheduled = True
+            QtCore.QTimer.singleShot(self.UI_FLUSH_GAP_MS, self.flush_ui)
         if not batch:
             return
         try:
@@ -813,6 +833,7 @@ DEBUG_CALC_PRINT = False   # True: τυπώνει μία γραμμή CALC αν�
 BUFFER_MS = 40             # σταθερό buffer (ms) από τη στιγμή που πατήθηκε η νότα μέχρι να παιχτεί στον παραλήπτη
 BUFFER_MIN_MS = 0         # κάτω όριο του slider
 BUFFER_MAX_MS = 100         # άνω όριο του slider
+PLAYBACK_FROM_PRESS_TS = False  # True: ο παραλήπτης παίζει με βάση την ώρα που πάτησα το πλήκτρο (rtmidi callback), όχι την ώρα που έφτασε η νότα στο κύριο νήμα
 ADAPTIVE_BUFFER = True      # leaky max: το buffer ανεβαίνει όταν μια νότα έρθει αργά και χαλαρώνει σιγά-σιγά
 RELAX_MS_PER_S = 10         # πόσα ms/δευτερόλεπτο "χαλαρώνει" το επιπλέον buffer (πρέπει να είναι << 1000)
 MAX_EXTRA_MS = 100          # ανώτατο επιπλέον buffer πάνω από τη βάση
@@ -886,6 +907,7 @@ def safe_close_port(port, label=""):
     for _k, _v in list(_open_inputs.items()):
         if _v is port:
             _open_inputs.pop(_k, None)
+    _input_stamp_q.pop(id(port), None)
     try:
         port.close()
         return True
@@ -896,6 +918,36 @@ def safe_close_port(port, label=""):
 
 
 _open_inputs = {}   # real_name -> mido input port (μένουν ανοιχτά για όλη τη ζωή της εφαρμογής)
+_input_stamp_q = {}  # id(port) -> deque[(cb_ts, msg)]: τα μηνύματα με την ώρα που έφτασαν από το rtmidi
+
+
+def _install_stamper(port):
+    """Το rtmidi καλεί το callback στο δικό του νήμα τη στιγμή που φτάνει το μήνυμα, άρα η ώρα (perf_counter)
+    δεν επηρεάζεται από το κύριο νήμα (Qt). Το κύριο νήμα παίρνει τα μηνύματα από την ουρά στο poll_midi_input."""
+    q = deque()
+    _input_stamp_q[id(port)] = q
+
+    def _cb(msg, _q=q, _clock=time.perf_counter):
+        _q.append((_clock(), msg))
+    port.callback = _cb
+    return q
+
+
+def drain_input(port):
+    """Επιστρέφει [(cb_ts, msg), ...] από τα νέα μηνύματα του port. cb_ts = ώρα άφιξης από το rtmidi
+    (None αν το port δεν έχει stamper και διαβάστηκε με iter_pending)."""
+    q = _input_stamp_q.get(id(port))
+    if q is None:
+        return [(None, m) for m in port.iter_pending()]
+    out = []
+    try:
+        while True:
+            out.append(q.popleft())
+    except IndexError:
+        pass
+    if getattr(port, "closed", False):
+        raise IOError("MIDI input port closed")
+    return out
 
 
 def acquire_input(real_name):
@@ -908,6 +960,7 @@ def acquire_input(real_name):
             port.callback = None            # τέλος "parking": ξανά polling
             for _ in port.iter_pending():   # πέτα ό,τι μαζεύτηκε όσο ήμασταν εκτός δωματίου
                 pass
+            _install_stamper(port)         # νέα ουρά: τα μηνύματα φτάνουν με timestamp από το rtmidi
             print(f"♻️ Reusing already-open MIDI input {real_name}")
             return port
         except Exception as e:
@@ -915,6 +968,10 @@ def acquire_input(real_name):
             _open_inputs.pop(real_name, None)
             _zombie_ports.append(port)
     port = open_input(real_name)
+    try:
+        _install_stamper(port)
+    except Exception as e:
+        print(f"⚠️ stamper not installed for {real_name}: {e} — using iter_pending")
     _open_inputs[real_name] = port
     return port
 
@@ -922,6 +979,7 @@ def acquire_input(real_name):
 def park_input(port):
     """Αντί για close() στο Leave: το port μένει ανοιχτό, τα μηνύματά του απορρίπτονται."""
     try:
+        _input_stamp_q.pop(id(port), None)
         port.callback = lambda msg: None
     except Exception as e:
         print(f"⚠️ park_input failed: {e}")
@@ -2116,8 +2174,7 @@ class RoomWindow(QWidget):
         if not hasattr(self, "_vel_levels"):
             self._vel_levels = {}
         level = max(self._vel_levels.get(username, 0.0), float(v))
-        self._vel_levels[username] = level
-        bar.setValue(int(level))
+        self._vel_levels[username] = level      # η μπάρα ζωγραφίζεται από το timer (≈33 Hz), όχι ανά νότα
 
         t = getattr(self, "_vel_decay_timer", None)
         if t is None:
@@ -2132,14 +2189,16 @@ class RoomWindow(QWidget):
         alive = False
         for user in list(levels.keys()):
             bar = self.user_velocity_bars.get(user)
-            new = levels[user] * 0.82 - 0.5
+            cur = levels[user]
+            if bar:
+                bar.setValue(int(cur))          # πρώτα εμφανίζεται η τρέχουσα τιμή, μετά πέφτει
+            new = cur * 0.82 - 0.5
             if new <= 0 or not bar:
                 levels.pop(user, None)
                 if bar:
                     bar.setValue(0)
                 continue
             levels[user] = new
-            bar.setValue(int(new))
             alive = True
         if not alive:
             self._vel_decay_timer.stop()
@@ -2536,115 +2595,134 @@ class RoomWindow(QWidget):
     def poll_midi_input(self):
         if not self.midi_inputs:
             return
-        for stream_id, inport in list(self.midi_inputs):
-            try:
-                pending = list(inport.iter_pending())
-                input_ts = time.perf_counter()
-            except Exception as e:
-                print(f"⚠️ MIDI input disconnected: {stream_id}: {e}")
-
-                safe_close_port(inport, stream_id)
-
-                lost_dev = self.stream_devices.get(stream_id)
-
-                self.midi_inputs = [
-                    (sid, port) for sid, port in self.midi_inputs if sid != stream_id
-                ]
-
-                self.stream_devices.pop(stream_id, None)
-
-                # αφαίρεσε από failed_inputs ώστε το hotplug να μπορεί να την ξανανοίξει
-                if lost_dev:
-                    self.failed_inputs.discard(lost_dev.lower())
-                    print(f"🔌 Device disconnected: {lost_dev} — waiting for it to reconnect")
-                    self.log_manager.log("DEVICE",f"⚠️ MIDI device disconnected: {lost_dev} — waiting for reconnect...")
-                    if getattr(self.main_app, "port_manager_dialog", None):
-                        self.main_app.port_manager_dialog.refresh_table()
-                    # ξεκίνα αυτόματη ασύγχρονη επαναφορά
-                    QtCore.QTimer.singleShot(
-                        3000, lambda d=lost_dev: self.try_reopen_device(d)
-                    )
-
-                continue
-
-            for msg in pending:
-
-                if msg.type in ("note_on", "note_off"):
+        # ΦΑΣΗ 0: παίρνουμε ό,τι μαζεύτηκε στα ports (με την ώρα άφιξης από το rtmidi)
+        batch = []          # (stream_id, cb_ts, input_ts, msg)
+        with STALL_WD.span("mi_drain"):
+            for stream_id, inport in list(self.midi_inputs):
+                try:
+                    pending = drain_input(inport)
                     input_ts = time.perf_counter()
-                    me = self.main_app.username
-                    note = getattr(msg, "note", None)
-                    velocity = getattr(msg, "velocity", None)
-                    self.record_midi_event(
-                        user=me,
-                        stream=stream_id,
-                        msg_type=msg.type,
-                        note=note,
-                        velocity=velocity,
-                        channel=getattr(msg, "channel", 0)
-                    )
-                    # --- Local visualization ---
-                    self.log_manager.log("MY_MIDI", f"{me}/{stream_id}: {msg.type} note={note} vel={velocity}")
-                    if hasattr(self, "piano"):
-                        # ΜΟΝΟ το note_on με velocity>0 ανάβει. Το note_off μπορεί να έχει velocity>0
-                        # (release velocity) και πρέπει να σβήνει το πλήκτρο.
-                        self.piano.note_event(getattr(msg, "channel", 0), note,
-                                              msg.type == "note_on" and (velocity or 0) > 0)
-                    if not self.local_mute and msg.type == "note_on":
-                        self.bump_velocity_bar(me, velocity)
-                    if self.local_mute:
-                        continue
-                    # --- Send to others over WebRTC ---
-                    # Skip network-originated messages (to prevent echo)
-                    if getattr(msg, "_from_network", False):
-                        continue  # don't resend notes that came from network
+                except Exception as e:
+                    print(f"⚠️ MIDI input disconnected: {stream_id}: {e}")
 
-                    if self.main_app.ws:
-                        self.midi_seq += 1
-                        midi_event = {
-                            "user": me,
-                            "stream": stream_id,
-                            "seq": self.midi_seq,
-                            "timestamp": time.perf_counter() + self.server_clock_offset,
-                            "input_ts": input_ts,
-                            "note": note,
-                            "velocity": velocity,
-                            "type": msg.type,
-                            "channel": getattr(msg, "channel", 0),  # 0..15
-                            "room": self.room_name,
-                            "tcp_midi": True,  # flag για τον server να το κάνει relay
-                        }
-                        self.exp.log_sent(self.midi_seq, stream_id, msg.type, getattr(msg, "channel", 0),
-                                          note, velocity, midi_event["timestamp"] - self.server_clock_offset,
-                                          input_ts)
-                        self.dispatch_midi_event(midi_event)
-                    else:
-                        print("⏳ WebSocket not connected, skipping send")
+                    safe_close_port(inport, stream_id)
 
-                elif msg.type in CHANNEL_MSG_FIELDS:
-                    # program change / CC / pitch bend / aftertouch: κρατούν το κανάλι και το όργανο
-                    if msg.type == "control_change" and getattr(msg, "control", None) in (120, 123) \
-                            and hasattr(self, "piano"):
-                        self.piano.clear_channel(getattr(msg, "channel", 0))
-                    if getattr(msg, "_from_network", False) or self.local_mute:
-                        continue
-                    params = {f: getattr(msg, f) for f in CHANNEL_MSG_FIELDS[msg.type]}
-                    self.record_midi_event(
-                        user=self.main_app.username, stream=stream_id, msg_type=msg.type,
-                        channel=getattr(msg, "channel", 0), extra=params)
-                    if self.main_app.ws:
-                        self.midi_seq += 1
-                        ev = {
-                            "user": self.main_app.username,
-                            "stream": stream_id,
-                            "seq": self.midi_seq,
-                            "timestamp": time.perf_counter() + self.server_clock_offset,
-                            "type": msg.type,
-                            "channel": getattr(msg, "channel", 0),
-                            "params": params,
-                            "room": self.room_name,
-                            "tcp_midi": True,
-                        }
-                        self.dispatch_midi_event(ev)
+                    lost_dev = self.stream_devices.get(stream_id)
+
+                    self.midi_inputs = [
+                        (sid, port) for sid, port in self.midi_inputs if sid != stream_id
+                    ]
+
+                    self.stream_devices.pop(stream_id, None)
+
+                    # αφαίρεσε από failed_inputs ώστε το hotplug να μπορεί να την ξανανοίξει
+                    if lost_dev:
+                        self.failed_inputs.discard(lost_dev.lower())
+                        print(f"🔌 Device disconnected: {lost_dev} — waiting for it to reconnect")
+                        self.log_manager.log("DEVICE",f"⚠️ MIDI device disconnected: {lost_dev} — waiting for reconnect...")
+                        if getattr(self.main_app, "port_manager_dialog", None):
+                            self.main_app.port_manager_dialog.refresh_table()
+                        # ξεκίνα αυτόματη ασύγχρονη επαναφορά
+                        QtCore.QTimer.singleShot(
+                            3000, lambda d=lost_dev: self.try_reopen_device(d)
+                        )
+
+                    continue
+                for cb_ts, msg in pending:
+                    batch.append((stream_id, cb_ts, input_ts, msg))
+        if not batch:
+            return
+        me = self.main_app.username
+        # ΦΑΣΗ 1: πρώτα η αποστολή (η διαδρομή της νότας προς τους άλλους), μετά οτιδήποτε τοπικό
+        with STALL_WD.span("mi_send"):
+            for stream_id, cb_ts, input_ts, msg in batch:
+                self._send_local_midi(me, stream_id, cb_ts, input_ts, msg)
+        # ΦΑΣΗ 2: τοπική απεικόνιση (καταγραφή, log, πιάνο, μπάρα)
+        for stream_id, cb_ts, input_ts, msg in batch:
+            self._local_midi_feedback(me, stream_id, msg)
+
+    def _send_local_midi(self, me, stream_id, cb_ts, input_ts, msg):
+        """Στέλνει μια τοπική νότα/μήνυμα καναλιού στους άλλους. Καμία δουλειά GUI εδώ."""
+        if msg.type in ("note_on", "note_off"):
+            if getattr(msg, "_from_network", False) or self.local_mute:
+                return              # δεν ξαναστέλνουμε ό,τι ήρθε από το δίκτυο / είμαστε muted
+            if not self.main_app.ws:
+                print("⏳ WebSocket not connected, skipping send")
+                return
+            note = getattr(msg, "note", None)
+            velocity = getattr(msg, "velocity", None)
+            channel = getattr(msg, "channel", 0)
+            self.midi_seq += 1
+            t_build = time.perf_counter()
+            stamp = cb_ts if (PLAYBACK_FROM_PRESS_TS and cb_ts is not None) else t_build
+            midi_event = {
+                "user": me,
+                "stream": stream_id,
+                "seq": self.midi_seq,
+                "timestamp": stamp + self.server_clock_offset,
+                "input_ts": input_ts,
+                "note": note,
+                "velocity": velocity,
+                "type": msg.type,
+                "channel": channel,  # 0..15
+                "room": self.room_name,
+                "tcp_midi": True,  # flag για τον server να το κάνει relay
+            }
+            self.dispatch_midi_event(midi_event)
+            self.exp.log_sent(self.midi_seq, stream_id, msg.type, channel, note, velocity,
+                              t_build, input_ts, cb_ts, time.perf_counter())
+        elif msg.type in CHANNEL_MSG_FIELDS:
+            # program change / CC / pitch bend / aftertouch: κρατούν το κανάλι και το όργανο
+            if getattr(msg, "_from_network", False) or self.local_mute:
+                return
+            params = {f: getattr(msg, f) for f in CHANNEL_MSG_FIELDS[msg.type]}
+            self.record_midi_event(
+                user=me, stream=stream_id, msg_type=msg.type,
+                channel=getattr(msg, "channel", 0), extra=params)
+            if self.main_app.ws:
+                self.midi_seq += 1
+                ev = {
+                    "user": me,
+                    "stream": stream_id,
+                    "seq": self.midi_seq,
+                    "timestamp": time.perf_counter() + self.server_clock_offset,
+                    "type": msg.type,
+                    "channel": getattr(msg, "channel", 0),
+                    "params": params,
+                    "room": self.room_name,
+                    "tcp_midi": True,
+                }
+                self.dispatch_midi_event(ev)
+
+    def _local_midi_feedback(self, me, stream_id, msg):
+        """Ό,τι δεν επηρεάζει την αποστολή: καταγραφή .mid, log, πιάνο, μπάρα velocity."""
+        if msg.type in ("note_on", "note_off"):
+            note = getattr(msg, "note", None)
+            velocity = getattr(msg, "velocity", None)
+            with STALL_WD.span("mi_record"):
+                self.record_midi_event(
+                    user=me,
+                    stream=stream_id,
+                    msg_type=msg.type,
+                    note=note,
+                    velocity=velocity,
+                    channel=getattr(msg, "channel", 0)
+                )
+            with STALL_WD.span("mi_log"):
+                self.log_manager.log("MY_MIDI", f"{me}/{stream_id}: {msg.type} note={note} vel={velocity}")
+            if hasattr(self, "piano"):
+                # ΜΟΝΟ το note_on με velocity>0 ανάβει. Το note_off μπορεί να έχει velocity>0
+                # (release velocity) και πρέπει να σβήνει το πλήκτρο.
+                with STALL_WD.span("mi_piano"):
+                    self.piano.note_event(getattr(msg, "channel", 0), note,
+                                          msg.type == "note_on" and (velocity or 0) > 0)
+            if not self.local_mute and msg.type == "note_on":
+                with STALL_WD.span("mi_bar"):
+                    self.bump_velocity_bar(me, velocity)
+        elif msg.type in CHANNEL_MSG_FIELDS:
+            if msg.type == "control_change" and getattr(msg, "control", None) in (120, 123) \
+                    and hasattr(self, "piano"):
+                self.piano.clear_channel(getattr(msg, "channel", 0))
 
     def assign_leader(self, target_user: str):
         # only current leader can assign

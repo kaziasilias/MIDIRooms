@@ -23,6 +23,10 @@ class Ui_UserRow(object):
         self.nameLabel = QtWidgets.QLabel(UserRow)
         self.nameLabel.setObjectName("nameLabel")
         self.topRowLayout.addWidget(self.nameLabel)
+        self.addrLabel = QtWidgets.QLabel(UserRow)
+        self.addrLabel.setStyleSheet("color: gray;")
+        self.addrLabel.setObjectName("addrLabel")
+        self.topRowLayout.addWidget(self.addrLabel)
         spacerItem = QtWidgets.QSpacerItem(40, 20, QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Minimum)
         self.topRowLayout.addItem(spacerItem)
         self.assignLeaderButton = QtWidgets.QPushButton(UserRow)
@@ -50,5 +54,6 @@ class Ui_UserRow(object):
         _translate = QtCore.QCoreApplication.translate
         UserRow.setWindowTitle(_translate("UserRow", "Form"))
         self.nameLabel.setText(_translate("UserRow", "User"))
+        self.addrLabel.setText(_translate("UserRow", ""))
         self.assignLeaderButton.setText(_translate("UserRow", "Assign Leader"))
         self.kickButton.setText(_translate("UserRow", "Kick"))

@@ -22,6 +22,7 @@ broken, closed, break_info), οπότε το υπόλοιπο P2P (fallback στ
 """
 import asyncio
 import json
+import select
 import socket
 import threading
 import time
@@ -185,8 +186,146 @@ class TcpPuncher:
 # ------------------------------------------------------------------------------------------------
 #  link
 # ------------------------------------------------------------------------------------------------
-async def open_streams(sock):
+class ThreadedStream:
+    """Ίδια διεπαφή με (StreamReader, StreamWriter) για το TcpLink/handshake (readline, write, close,
+    transport.get_write_buffer_size), αλλά η ΛΗΨΗ γίνεται από δικό της νήμα: select() + recv() και αμέσως
+    perf_counter(), πριν περάσει από το event loop (asyncio/qasync/Qt). Έτσι το `last_ts` της κάθε γραμμής είναι
+    η στιγμή που η εφαρμογή είδε πρώτη φορά τα bytes, ανεξάρτητα από το αν το κύριο νήμα ήταν απασχολημένο.
+    Η αποστολή μένει στο κύριο νήμα (άμεσο non-blocking send), για να μη προστεθεί καθυστέρηση στην αποστολή."""
+    RECV = 65536
+    SELECT_TIMEOUT = 0.5
+
+    def __init__(self, sock, loop, clock=time.perf_counter):
+        sock.setblocking(False)
+        self.sock = sock
+        self.loop = loop
+        self.now = clock
+        self.last_ts = None             # στιγμή λήψης (clock) της γραμμής που επέστρεψε το τελευταίο readline()
+        self._q = asyncio.Queue()
+        self._closed = False
+        self._wbuf = bytearray()
+        self._flush_handle = None
+        self._thread = threading.Thread(target=self._rx_loop, name="tcp-rx", daemon=True)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    # ---------- λήψη (στο νήμα) ----------
+    def _post(self, item):
+        try:
+            self.loop.call_soon_threadsafe(self._q.put_nowait, item)
+        except RuntimeError:                # το loop έκλεισε
+            pass
+
+    def _rx_loop(self):
+        buf = b""
+        try:
+            while not self._closed:
+                try:
+                    r, _, _ = select.select([self.sock], [], [], self.SELECT_TIMEOUT)
+                except (OSError, ValueError):
+                    break
+                if not r:
+                    continue
+                try:
+                    chunk = self.sock.recv(self.RECV)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    break
+                t = self.now()
+                if not chunk:
+                    break
+                buf += chunk
+                while True:
+                    i = buf.find(b"\n")
+                    if i < 0:
+                        break
+                    line, buf = buf[:i + 1], buf[i + 1:]
+                    self._post((line, t))
+        finally:
+            self._post((None, self.now()))
+
+    async def readline(self):
+        line, t = await self._q.get()
+        if line is None:
+            self._q.put_nowait((None, t))   # το EOF μένει διαθέσιμο σε κάθε επόμενο readline
+            return b""
+        self.last_ts = t
+        return line
+
+    # ---------- αποστολή (στο κύριο νήμα) ----------
+    def write(self, data):
+        if self._closed:
+            return
+        if self._wbuf:
+            self._wbuf += data
+            return
+        try:
+            n = self.sock.send(data)
+        except (BlockingIOError, InterruptedError):
+            n = 0
+        except OSError:
+            self._fail()
+            return
+        if n < len(data):
+            self._wbuf += data[n:]
+            self._schedule_flush()
+
+    def _schedule_flush(self):
+        if self._flush_handle is None and not self._closed:
+            self._flush_handle = self.loop.call_later(0.001, self._flush)
+
+    def _flush(self):
+        self._flush_handle = None
+        if self._closed or not self._wbuf:
+            return
+        try:
+            n = self.sock.send(bytes(self._wbuf))
+        except (BlockingIOError, InterruptedError):
+            n = 0
+        except OSError:
+            self._fail()
+            return
+        del self._wbuf[:n]
+        if self._wbuf:
+            self._schedule_flush()
+
+    def _fail(self):
+        self.close()
+        self._q.put_nowait((None, self.now()))
+
+    def get_write_buffer_size(self):
+        return len(self._wbuf)
+
+    @property
+    def transport(self):
+        return self
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)    # ξυπνά το νήμα λήψης
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+async def open_streams(sock, threaded=False):
+    """threaded=True: λήψη από δικό της νήμα με timestamp στο socket (ThreadedStream). Αλλιώς asyncio streams."""
     sock.setblocking(False)
+    if threaded:
+        st = ThreadedStream(sock, asyncio.get_running_loop()).start()
+        return st, st
     return await asyncio.open_connection(sock=sock)
 
 
@@ -275,6 +414,7 @@ class TcpLink:
                     self._break("connection closed by the other side")
                     return
                 now = self.now()
+                rx_ts = getattr(self.reader, "last_ts", None)     # στιγμή λήψης στο socket (μόνο με ThreadedStream)
                 self.last_rx = now
                 try:
                     pkt = json.loads(line)
@@ -289,7 +429,10 @@ class TcpLink:
                         self.rx_last = s
                         self.stats["delivered"] += 1
                         try:
-                            self.deliver(pkt.get("e"))
+                            ev = pkt.get("e")
+                            if rx_ts is not None and isinstance(ev, dict):
+                                ev["_sock_ts"] = rx_ts
+                            self.deliver(ev)
                         except Exception as e:
                             print("⚠️ TCP P2P deliver error:", e)
                     self._schedule_ack()

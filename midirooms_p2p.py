@@ -43,6 +43,7 @@ P2P_MAX_ACK_AGE_S = 3.0         # αν ένα event μένει τόσο χωρί
 P2P_HEDGE_S = 0.3               # event χωρίς ack για τόσο => στέλνεται ΚΑΙ μέσω server (ο παραλήπτης κρατά το πρώτο που φτάνει).
                                 # None = απενεργοποιημένο
 P2P_RECONNECT_DELAYS_S = (5, 10, 20, 40, 60)   # αναμονή πριν από κάθε νέα προσπάθεια P2P μετά από πτώση (μετά: 60 s)
+SOCKET_RX_THREAD = True         # True: η λήψη TCP γίνεται από δικό της νήμα με timestamp στο socket (στήλες sock_arrival_s/net_os_ms/app_ms)· False: asyncio streams όπως πριν
 P2P_STRICT = True               # True: το MIDI πάει ΜΟΝΟ P2P — ποτέ μέσω server· αν δεν υπάρχει link, περιμένει (ξαναδοκιμάζει συνεχώς)
 P2P_RECONNECT_MAX = 12          # μέγιστες προσπάθειες επανασύνδεσης ανά ζευγάρι
 P2P_STATS_EVERY_S = 2.0         # διαγνωστικά στο log: στατιστικά του link κάθε τόσα δευτερόλεπτα (όταν υπάρχει κίνηση)
@@ -156,6 +157,10 @@ class StallWatchdog:
         self._cpu_ok = False
         self._cyc_per_ms = 0.0
         self.cpu_acc = {"stall": [0, 0.0, 0.0], "mini": [0, 0.0, 0.0]}   # [πλήθος, ms ρολογιού, ms CPU]
+        # garbage collector: [πλήθος, συνολικά ms, μέγιστο ms] ανά γενιά 0/1/2
+        self.gc_stats = [[0, 0.0, 0.0], [0, 0.0, 0.0], [0, 0.0, 0.0]]
+        self._gc_t0 = 0.0
+        self._gc_cb_installed = False
 
     # ---- CPU time του κύριου νήματος ----
     def _cpu_init(self):
@@ -283,6 +288,28 @@ class StallWatchdog:
     def span(self, label):
         return _Span(self, label)
 
+    GC_LOG_MS = 3.0     # παύση του garbage collector που γράφεται ως GC στο log
+
+    def _gc_cb(self, phase, info):
+        """gc.callbacks: μετρά τη διάρκεια κάθε σάρωσης. Κοστίζει ~1 µs, γράφει στο αρχείο μόνο αν ≥ GC_LOG_MS."""
+        try:
+            if phase == "start":
+                self._gc_t0 = time.perf_counter()
+                return
+            t1 = time.perf_counter()
+            dt = (t1 - self._gc_t0) * 1000.0
+            g = info.get("generation", 0)
+            st = self.gc_stats[g if 0 <= g <= 2 else 2]
+            st[0] += 1
+            st[1] += dt
+            if dt > st[2]:
+                st[2] = dt
+            if dt >= self.GC_LOG_MS and self.enabled:
+                self._write(f"GC t={t1:.6f} gen={g} {dt:.1f} ms collected={info.get('collected', 0)} "
+                            f"thread={'main' if threading.get_ident() == self._main_id else 'other'}")
+        except Exception:
+            pass
+
     def summary(self, final=False):
         rows = []
         for lab, (n, tot, mx, n5, n10, n20) in list(self.span_stats.items()):
@@ -293,6 +320,8 @@ class StallWatchdog:
         for tot, lab, n, mx, n5, n10, n20 in rows:
             self._write(f"#   {lab:<22} n={n:<7} total={tot:9.1f} mean={tot / max(n, 1):7.3f} max={mx:7.1f}  "
                         f">5:{n5}  >10:{n10}  >20:{n20}")
+        self._write("#   GC: " + " | ".join(f"gen{i} n={v[0]} total={v[1]:.1f} ms max={v[2]:.1f} ms"
+                                         for i, v in enumerate(self.gc_stats)))
         mrows = sorted(((v[1], k, v[0]) for k, v in list(self.mini_stats.items())), reverse=True)
         self._write(f"#   mini-stalls (>{self.MINI_MS:.0f} ms) total={self.n_mini}; ανά ενεργό span:")
         for tot, k, n in mrows:
@@ -323,6 +352,10 @@ class StallWatchdog:
             self._timer.start(int(self.INTERVAL_MS))
             self._t = threading.Thread(target=self._run, name="midirooms-watchdog", daemon=True)
             self.enabled = True
+            if not self._gc_cb_installed:
+                import gc
+                gc.callbacks.append(self._gc_cb)
+                self._gc_cb_installed = True
             self._t.start()
             print(f"🩺 StallWatchdog: {self.path}")
         except Exception as e:
@@ -474,6 +507,21 @@ class _Span:
         return False
 
 
+def _gc_freeze_once():
+    """Μία φορά, λίγο μετά το άνοιγμα του δωματίου: καθαρίζει και «παγώνει» (gc.freeze) τα αντικείμενα που
+    υπάρχουν ήδη (Qt, widgets, modules), ώστε οι μελλοντικές πλήρεις σαρώσεις του garbage collector να μη τα
+    ξανασαρώνουν. Μειώνει τις παύσεις gen2 (15-40 ms) κατά το παίξιμο. Η ίδια η κλήση κρατά λίγα ms, μία φορά."""
+    try:
+        import gc
+        t0 = time.perf_counter()
+        gc.collect()
+        gc.freeze()
+        dt = (time.perf_counter() - t0) * 1000.0
+        STALL_WD.note(f"GC_FREEZE took={dt:.1f}ms frozen={gc.get_freeze_count()}")
+    except Exception:
+        pass
+
+
 STALL_WD = StallWatchdog()
 
 
@@ -579,6 +627,9 @@ class ExperimentRecorder:
       offset_src       : p2p (offset από το link με τον αποστολέα) / server (offset από τον server) / none
       peer_offset_ms   : offset peer − εγώ (ms) που χρησιμοποιήθηκε όταν offset_src = p2p
       loop_lag_ms      : πόση ώρα (ms) το κύριο νήμα δεν είχε τρέξει τον σφυγμό του StallWatchdog τη στιγμή του event
+      sock_arrival_s   : perf_counter τη στιγμή που τα bytes της νότας βγήκαν από το socket (νήμα λήψης, πριν το event loop)
+      net_os_ms        : sock_arrival - sender_ts  = δίκτυο + λειτουργικό (+ αποστολή)
+      app_ms           : arrival - sock_arrival    = καθυστέρηση μέσα στην εφαρμογή (event loop, parse)·  net_os_ms + app_ms = transit_est_ms
 
     Στήλες SENT (όλες οι ώρες perf_counter του αποστολέα):
       send_ts_s : πότε χτίστηκε το event (timestamp που πάει στον παραλήπτη)
@@ -593,7 +644,8 @@ class ExperimentRecorder:
                  "buf_base_ms", "buf_extra_ms", "delay_ms", "slack_ms", "late",
                  "play_time_s", "played_s", "lateness_ms", "send_ms", "eff_delay_ms",
                  "adaptive", "server_offset_ms", "server_jitter_ms", "status", "via",
-                 "offset_src", "peer_offset_ms", "loop_lag_ms", "bridge_q"]
+                 "offset_src", "peer_offset_ms", "loop_lag_ms", "bridge_q",
+                 "sock_arrival_s", "net_os_ms", "app_ms"]
     SENT_COLS = ["seq", "stream", "type", "ch", "note", "vel", "send_ts_s", "input_ts", "cb_ts", "done_ts"]
 
     def __init__(self):
@@ -830,7 +882,7 @@ CHANNEL_MSG_FIELDS = {
 
 # --- Συγχρονισμός / buffer αναπαραγωγής ---------------------------------------------------
 DEBUG_CALC_PRINT = False   # True: τυπώνει μία γραμμή CALC ανά νότα (αργό στην κονσόλα των Windows)
-BUFFER_MS = 40             # σταθερό buffer (ms) από τη στιγμή που πατήθηκε η νότα μέχρι να παιχτεί στον παραλήπτη
+BUFFER_MS = 20             # σταθερό buffer (ms) από τη στιγμή που πατήθηκε η νότα μέχρι να παιχτεί στον παραλήπτη
 BUFFER_MIN_MS = 0         # κάτω όριο του slider
 BUFFER_MAX_MS = 100         # άνω όριο του slider
 PLAYBACK_FROM_PRESS_TS = False  # True: ο παραλήπτης παίζει με βάση την ώρα που πάτησα το πλήκτρο (rtmidi callback), όχι την ώρα που έφτασε η νότα στο κύριο νήμα
@@ -1445,6 +1497,7 @@ class RoomWindow(QWidget):
         self.is_creator = is_creator
         self.ui = Ui_roomwindow()
         self.ui.setupUi(self)
+        QtCore.QTimer.singleShot(2500, _gc_freeze_once)
         self.ui.StartButton.clicked.connect(self.start_recording)
         self.ui.StopButton.clicked.connect(self.stop_recording)
         self.ui.startMetronomeButton.clicked.connect(self.start_metronome_clicked)
@@ -1480,6 +1533,7 @@ class RoomWindow(QWidget):
         self._auto_start_room_log()
         self.user_ui_elements = {}
         self.user_name_labels = {}      # username -> QLabel (για την ένδειξη "(leader)")
+        self.user_addrs = {}            # username -> "ip:port" του ενεργού TCP link (για τον ίδιο: η τοπική διεύθυνση)
         self.user_ips = {}              # username -> IP όπως τη βλέπει ο server
         self._logged_ips = set()        # χρήστες των οποίων η IP έχει ήδη γραφτεί στο log
         self.user_velocity_bars = {}
@@ -1512,6 +1566,7 @@ class RoomWindow(QWidget):
         self.peer_jitter = {}
         self.rtt_samples = {}
         self.remote_playback_timer = QtCore.QTimer()
+        self.remote_playback_timer.setTimerType(QtCore.Qt.PreciseTimer)   # όχι Coarse: η νότα να παίζει στην ώρα της
         self.remote_playback_timer.timeout.connect(self.process_remote_midi_queue)
         self.remote_playback_timer.start(2)
         self.server_clock_offset = 0.0  # διαφορά τοπικού ρολογιού από τον server
@@ -1535,6 +1590,7 @@ class RoomWindow(QWidget):
 
         # Poll MIDI input
         self.timer = QtCore.QTimer()
+        self.timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.timer.timeout.connect(self.poll_midi_input)
         self.timer.start(1)
         self.ping_timer = QtCore.QTimer()
@@ -1782,6 +1838,7 @@ class RoomWindow(QWidget):
     def _p2p_broken(self, peer, pending):
         """Το link δεν παίρνει ack: τα απλήρωτα events ξαναστέλνονται μέσω server και το ζευγάρι πάει σε relay."""
         peer.state = "failed"
+        self._set_user_addr(peer.user, None)
         info = peer.link.break_info if peer.link is not None and peer.link.break_info else {}
         fmt = lambda v: "-" if v is None else f"{v:.0f}"
         self.log_manager.log("SYSTEM", f"⚠️ P2P link with {peer.user} stopped answering — "
@@ -1803,15 +1860,27 @@ class RoomWindow(QWidget):
         if peer.state == "up" and peer.link is not None and not peer.link.broken:
             peer.link.close()
         peer.state = "failed"
+        self._set_user_addr(peer.user, None)
         self.log_manager.log("SYSTEM", f"↪️ P2P with {peer.user} not available ({reason}) — " + ("waiting for P2P (retrying)" if P2P_STRICT else "using the server relay"))
         self._p2p_drop_pc(peer)
         self._p2p_schedule_reconnect(peer)
+
+    def _set_user_addr(self, user, addr):
+        """Δείχνει δίπλα στο όνομα το ip:port του ενεργού link (addr=None: σβήνει την ένδειξη)."""
+        if addr:
+            self.user_addrs[user] = addr
+        else:
+            self.user_addrs.pop(user, None)
+        row = self.user_ui_elements.get(user)
+        if row is not None:
+            row.ui.addrLabel.setText(f"({addr})" if addr else "")
 
     def p2p_close_peer(self, user, reason=""):
         peer = self.p2p_peers.pop(user, None)
         if not peer:
             return
         peer.state = "closed"
+        self._set_user_addr(user, None)
         for t in (peer.reconn, peer.stats):
             if t is not None:
                 t.cancel()
@@ -2031,7 +2100,7 @@ class RoomWindow(QWidget):
         """Μια TCP σύνδεση στήθηκε (εισερχόμενη ή εξερχόμενη): hello, έλεγχος ταυτότητας, tie-break, link."""
         me = self.main_app.username
         try:
-            reader, writer = await tcp_punch.open_streams(sock)
+            reader, writer = await tcp_punch.open_streams(sock, threaded=SOCKET_RX_THREAD)
             hello = await tcp_punch.handshake(reader, writer, me, self.p2p_sid)
         except Exception:
             hello = None
@@ -2078,6 +2147,8 @@ class RoomWindow(QWidget):
         try:
             la, ra = sock.getsockname(), sock.getpeername()
             path = f"{la[0]}:{la[1]} <-> {ra[0]}:{ra[1]} ({'inbound' if inbound else 'outbound'})"
+            self._set_user_addr(peer.user, f"{ra[0]}:{ra[1]}")
+            self._set_user_addr(self.main_app.username, f"{la[0]}:{la[1]}")
         except OSError:
             path = "unknown"
         self.log_manager.log("SYSTEM", f"🔗 P2P (TCP) link up with {peer.user} ({ms:.0f} ms to connect) — MIDI goes directly")
@@ -2979,6 +3050,11 @@ class RoomWindow(QWidget):
                         "via": data.get("_via", "relay"),
                         "loop_lag_ms": f"{STALL_WD.lag_ms():.1f}",   # πόση ώρα το κύριο νήμα δεν είχε τρέξει (StallWatchdog)
                     }
+                    sock_ts = data.get("_sock_ts")
+                    if sock_ts is not None:
+                        exp_rec["sock_arrival_s"] = f"{sock_ts:.6f}"
+                        exp_rec["net_os_ms"] = f"{(sock_ts - sender_ts_local) * 1000.0:.3f}"
+                        exp_rec["app_ms"] = f"{(arrival - sock_ts) * 1000.0:.3f}"
                 if DEBUG_CALC_PRINT:
                     print(f"CALC ts_server={sender_ts_server:.1f} my_offset={self.server_clock_offset:.1f} play_time={play_time:.1f} now={time.perf_counter():.1f} diff={play_time-time.perf_counter():.3f}")
                 is_noteoff = (msg_type == "note_off" or
@@ -3299,6 +3375,8 @@ class RoomWindow(QWidget):
         row = container.ui
         row.nameLabel.setText(username)
         self.user_name_labels[username] = row.nameLabel
+        if self.user_addrs.get(username):
+            row.addrLabel.setText(f"({self.user_addrs[username]})")
         if self.user_ips.get(username):
             row.nameLabel.setToolTip(f"IP: {self.user_ips[username]}")
         # τα κουμπιά Assign Leader / Kick εμφανίζονται από το update_leader_ui()
@@ -4650,6 +4728,28 @@ class SettingsWindow(QWidget):
         self.close()
 
 
+def _opt_out_of_timer_throttling():
+    """Windows 10 (2004+) / 11: το timeBeginPeriod ισχύει ανά διεργασία και αγνοείται όταν το παράθυρο δεν είναι
+    μπροστά (ελαχιστοποιημένο/καλυμμένο), οπότε οι timers πέφτουν στα ~15,6 ms (στις δοκιμές 1/12: lateness ~11 ms
+    αντί για ~1 ms). Εδώ η διεργασία δηλώνει ότι ΔΕΝ θέλει ούτε αυτό το throttling ούτε EcoQoS στο παρασκήνιο."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+        EXEC_SPEED, IGNORE_TIMER_RES = 0x1, 0x4
+        st = PROCESS_POWER_THROTTLING_STATE(1, EXEC_SPEED | IGNORE_TIMER_RES, 0)    # StateMask 0 = opt-out
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        ok = k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(st), ctypes.sizeof(st))   # 4 = ProcessPowerThrottling
+        print("⏱️ timer-resolution/EcoQoS throttling opt-out:", "OK" if ok else f"failed (WinError {ctypes.GetLastError()})")
+    except Exception as e:
+        print("⚠️ timer throttling opt-out δεν εφαρμόστηκε:", e)
+
+
 if __name__ == "__main__":
     # ---- crash logging ----
     # Το PyQt5 τερματίζει ΟΛΗ την εφαρμογή (qFatal) αν ένα slot πετάξει exception.
@@ -4674,6 +4774,7 @@ if __name__ == "__main__":
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_UseHighDpiPixmaps, True)
     import ctypes
     ctypes.windll.winmm.timeBeginPeriod(1)   # set timer resolution to 1 ms
+    _opt_out_of_timer_throttling()
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     loop = QEventLoop(app)

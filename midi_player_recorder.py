@@ -383,6 +383,7 @@ class MidiRecorderTab(QtWidgets.QWidget):
         self.zeroCombo = QtWidgets.QComboBox()
         self.zeroCombo.addItem("Record press", "press")
         self.zeroCombo.addItem("First message", "first")
+        self.zeroCombo.setCurrentIndex(1)           # προεπιλογή: First message
         opt_row.addWidget(self.zeroCombo)
         opt_row.addStretch(1)
         layout.addLayout(opt_row)

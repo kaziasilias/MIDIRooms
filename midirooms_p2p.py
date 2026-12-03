@@ -626,6 +626,8 @@ class ExperimentRecorder:
       adaptive, server_offset_ms, server_jitter_ms
       offset_src       : p2p (offset από το link με τον αποστολέα) / server (offset από τον server) / none
       peer_offset_ms   : offset peer − εγώ (ms) που χρησιμοποιήθηκε όταν offset_src = p2p
+      peer_rtt_ms      : RTT (ms) του δείγματος συγχρονισμού από το οποίο βγήκε το peer_offset_ms· το σφάλμα του offset
+                         φράσσεται περίπου από peer_rtt_ms/2 (κενό αν δεν υπάρχει δείγμα)
       loop_lag_ms      : πόση ώρα (ms) το κύριο νήμα δεν είχε τρέξει τον σφυγμό του StallWatchdog τη στιγμή του event
       sock_arrival_s   : perf_counter τη στιγμή που τα bytes της νότας βγήκαν από το socket (νήμα λήψης, πριν το event loop)
       net_os_ms        : sock_arrival - sender_ts  = δίκτυο + λειτουργικό (+ αποστολή)
@@ -645,7 +647,7 @@ class ExperimentRecorder:
                  "play_time_s", "played_s", "lateness_ms", "send_ms", "eff_delay_ms",
                  "adaptive", "server_offset_ms", "server_jitter_ms", "status", "via",
                  "offset_src", "peer_offset_ms", "loop_lag_ms", "bridge_q",
-                 "sock_arrival_s", "net_os_ms", "app_ms"]
+                 "sock_arrival_s", "net_os_ms", "app_ms", "peer_rtt_ms"]
     SENT_COLS = ["seq", "stream", "type", "ch", "note", "vel", "send_ts_s", "input_ts", "cb_ts", "done_ts"]
 
     def __init__(self):
@@ -1833,6 +1835,9 @@ class RoomWindow(QWidget):
         off = peer.link.peer_offset if peer.link is not None else None
         if off is not None:
             ev["_peer_off"] = off
+            rtt = peer.link.peer_rtt
+            if rtt is not None:
+                ev["_peer_rtt"] = rtt
         self.on_midi_message(json.dumps(ev))
 
     def _p2p_broken(self, peer, pending):
@@ -3050,6 +3055,8 @@ class RoomWindow(QWidget):
                         "via": data.get("_via", "relay"),
                         "loop_lag_ms": f"{STALL_WD.lag_ms():.1f}",   # πόση ώρα το κύριο νήμα δεν είχε τρέξει (StallWatchdog)
                     }
+                    if data.get("_peer_rtt") is not None:
+                        exp_rec["peer_rtt_ms"] = f"{data['_peer_rtt'] * 1000.0:.3f}"
                     sock_ts = data.get("_sock_ts")
                     if sock_ts is not None:
                         exp_rec["sock_arrival_s"] = f"{sock_ts:.6f}"

@@ -19,6 +19,7 @@ import csv
 from datetime import datetime
 from qasync import QEventLoop
 import uuid, types, threading
+import heapq, itertools, ctypes
 from collections import OrderedDict, deque
 try:
     from aiortc import RTCPeerConnection, RTCConfiguration, RTCIceServer, RTCSessionDescription
@@ -130,7 +131,7 @@ class StallWatchdog:
     Δεν αγγίζει το πρωτόκολλο, το UI ή την αποστολή MIDI. Οι ώρες perf_counter είναι ίδιες με του CSV."""
     INTERVAL_MS = 5.0
     STALL_MS = 50.0     # κατώφλι για καταγραφή stall
-    DUMP_MS = 100.0     # από πότε αποθηκεύεται η στοίβα του κύριου νήματος
+    DUMP_MS = 50.0      # από πότε αποθηκεύεται η στοίβα του κύριου νήματος (πριν 100: τα stalls των 50-100 ms δεν είχαν στοίβα)
     DUMP_EVERY_MS = 250.0
     MINI_MS = 12.0      # μικρότερες καθυστερήσεις του κύριου νήματος (π.χ. ~20 ms): καταγράφονται με το ενεργό span
     SPAN_LOG_MS = 10.0  # span που κρατά περισσότερο από αυτό γράφεται ως SPAN στο log
@@ -155,6 +156,7 @@ class StallWatchdog:
         self._next_summary = 0.0
         # CPU time του κύριου νήματος (μόνο Windows): ξεχωρίζει «δούλευε» από «δεν έπαιρνε CPU»
         self._cpu_ok = False
+        self._sys_ok = False
         self._cyc_per_ms = 0.0
         self.cpu_acc = {"stall": [0, 0.0, 0.0], "mini": [0, 0.0, 0.0]}   # [πλήθος, ms ρολογιού, ms CPU]
         # garbage collector: [πλήθος, συνολικά ms, μέγιστο ms] ανά γενιά 0/1/2
@@ -186,6 +188,13 @@ class StallWatchdog:
             self._k32, self._ct, self._h = k32, ctypes, h
             self._cyc = ctypes.c_ulonglong()
             self._ft = [wintypes.FILETIME() for _ in range(4)]
+            try:                                   # φόρτος ΟΛΟΥ του συστήματος (όλοι οι πυρήνες, όλες οι διεργασίες)
+                k32.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
+                k32.GetSystemTimes.restype = wintypes.BOOL
+                self._sft = [wintypes.FILETIME() for _ in range(3)]
+                self._sys_ok = True
+            except Exception:
+                self._sys_ok = False
             self._cpu_ok = True
         except Exception as e:
             print(f"⚠️ StallWatchdog: CPU time μη διαθέσιμο: {e}")
@@ -202,9 +211,36 @@ class StallWatchdog:
             ticks = 0
             if self._k32.GetThreadTimes(self._h, *[ct.byref(f) for f in self._ft]):
                 ticks = sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in self._ft[2:])   # kernel + user
-            return (self._cyc.value, ticks)
+            return (self._cyc.value, ticks, self._sys_sample())
         except Exception:
             return None
+
+    def _sys_sample(self):
+        """(idle, kernel+user) σε 100 ns για ΟΛΟ το σύστημα, ή None."""
+        if not self._sys_ok:
+            return None
+        try:
+            ct = self._ct
+            if not self._k32.GetSystemTimes(*[ct.byref(f) for f in self._sft]):
+                return None
+            v = [(f.dwHighDateTime << 32 | f.dwLowDateTime) for f in self._sft]
+            return (v[0], v[1] + v[2])          # το kernel time περιλαμβάνει το idle
+        except Exception:
+            return None
+
+    @staticmethod
+    def _sys_txt(s0, s1):
+        """' sys_cpu=NN%': πόσο απασχολημένο ήταν ΟΛΟ το σύστημα ανάμεσα στα δύο δείγματα (ξεχωρίζει GIL από φόρτο/λειτουργικό)."""
+        try:
+            a, b = s0[3], s1[3]
+            if a is None or b is None:
+                return ""
+            tot = b[1] - a[1]
+            if tot <= 0:
+                return ""
+            return f" sys_cpu={100.0 * (1.0 - (b[0] - a[0]) / tot):.0f}%"
+        except Exception:
+            return ""
 
     def _cpu_calibrate(self):
         """Πόσοι κύκλοι CPU αντιστοιχούν σε 1 ms όταν ένα νήμα δουλεύει συνεχώς (μέτρηση στο νήμα του watchdog)."""
@@ -411,6 +447,7 @@ class StallWatchdog:
         in_mini = False
         mini_start = 0.0
         mini_labels = []
+        mini_stack = []
         self._cpu_calibrate()
         hist = deque(maxlen=80)              # πρόσφατα δείγματα CPU (t, κύκλοι, ticks) του κύριου νήματος, ~400 ms
         mini_s0 = None
@@ -421,7 +458,7 @@ class StallWatchdog:
             time.sleep(iv)
             now = time.perf_counter()
             smp = self._cpu_sample()
-            cur_s = (now, smp[0], smp[1]) if smp else None
+            cur_s = (now, smp[0], smp[1], smp[2]) if smp else None
             if cur_s:
                 hist.append(cur_s)
             thr_lag = max(0.0, (now - expected) * 1000.0)       # καθυστέρηση του ίδιου του watchdog νήματος
@@ -440,6 +477,12 @@ class StallWatchdog:
                     mini_start = self.last_beat
                     mini_s0 = self._cpu_pick(hist, mini_start)
                     mini_labels = []
+                    mini_stack = []
+                if age > self.MINI_MS + 8.0 and not mini_stack:    # μία φορά, ~20 ms μέσα στο κόλλημα
+                    try:
+                        mini_stack = self._main_stack()
+                    except Exception:
+                        mini_stack = []
                 try:
                     cur = ">".join(self._stack[-3:]) or "(event loop/Qt)"
                 except Exception:
@@ -458,8 +501,10 @@ class StallWatchdog:
                     cpu_txt = ""
                     ep = self._cpu_episode("mini", mini_s0, cur_s)
                     if ep:
-                        cpu_txt = f" cpu={ep[1]:.1f}ms({ep[1] / ep[0] * 100:.0f}%)"
+                        cpu_txt = f" cpu={ep[1]:.1f}ms({ep[1] / ep[0] * 100:.0f}%)" + self._sys_txt(mini_s0, cur_s)
                     self._write(f"MINI t={mini_start:.6f} {dur:.1f} ms thr_lag={thr_lag:.1f}{cpu_txt} active={' | '.join(mini_labels)}")
+                    if dur >= 20.0 and mini_stack:       # η στοίβα Python του κύριου νήματος στη μέση του κολλήματος
+                        self._write("    mini stack: " + " | ".join(l.strip().replace("\n", " ") for l in mini_stack[-4:]))
             if age > self.STALL_MS:
                 if not in_stall:
                     in_stall = True
@@ -481,7 +526,7 @@ class StallWatchdog:
                 cpu_txt = ""
                 ep = self._cpu_episode("stall", stall_s0, cur_s)
                 if ep:
-                    cpu_txt = f" cpu={ep[1]:.1f} ms ({ep[1] / ep[0] * 100:.0f}%) cpu_ticks={ep[2]:.1f} ms"
+                    cpu_txt = f" cpu={ep[1]:.1f} ms ({ep[1] / ep[0] * 100:.0f}%) cpu_ticks={ep[2]:.1f} ms" + self._sys_txt(stall_s0, cur_s)
                 self._write(f"[{_dt.now().strftime('%H:%M:%S.%f')[:-3]}] STALL {dur:.1f} ms "
                             f"(perf_counter {stall_start:.6f} -> {self.last_beat:.6f}) "
                             f"watchdog_thread_lag_max={thr_max:.1f} ms{cpu_txt}")
@@ -539,6 +584,117 @@ def spanned(label):
                 STALL_WD.span_exit(label, t0)
         return wrapper
     return deco
+
+
+_WIN_TIMER_SET = False
+
+
+def _win_timer_begin():
+    """Windows: ανάλυση timer 1 ms για όλη τη διεργασία (timeBeginPeriod). Το έκανε έμμεσα το Qt PreciseTimer·
+    τώρα που η αποστολή και η αναπαραγωγή δεν εξαρτώνται από timers του Qt, το ζητάμε ρητά."""
+    global _WIN_TIMER_SET
+    if _WIN_TIMER_SET or sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+        _WIN_TIMER_SET = True
+    except Exception:
+        pass
+
+
+def _win_boost_thread(level=1):
+    """Windows: λίγο υψηλότερη προτεραιότητα (THREAD_PRIORITY_ABOVE_NORMAL = 1) για το καλούν νήμα. Τα νήματα
+    αποστολής/αναπαραγωγής κοιμούνται τον περισσότερο χρόνο και δουλεύουν μερικά δέκατα του ms ανά νότα."""
+    if sys.platform != "win32":
+        return
+    try:
+        k = ctypes.windll.kernel32
+        k.SetThreadPriority(k.GetCurrentThread(), level)
+    except Exception:
+        pass
+
+
+class PlayoutThread:
+    """Αναπαραγωγή των νοτών που έρχονται από το δίκτυο, ΕΚΤΟΣ του κύριου νήματος (Qt).
+    Κρατά ένα heap με (play_time, αύξων αριθμός, event). Κοιμάται μέχρι το πιο κοντινό play_time (Condition.wait,
+    ξυπνά νωρίτερα αν μπει νότα με πιο κοντινή ώρα) και το τελευταίο ~1.5 ms περιμένει με time.sleep(0), για ακρίβεια.
+    play_fn(event) καλείται στο νήμα αυτό· drop_fn(event) για νότες με play_time > FAR_FUTURE_S μπροστά
+    (δηλητηριασμένες, π.χ. offset που δεν είχε συγχρονιστεί)."""
+    FAR_FUTURE_S = 5.0
+    SPIN_S = 0.0015
+
+    def __init__(self, play_fn, drop_fn=None, name="midirooms-playout"):
+        self._heap = []
+        self._n = itertools.count()
+        self._cv = threading.Condition()
+        self._stop = False
+        self._play = play_fn
+        self._drop = drop_fn
+        self._t = threading.Thread(target=self._run, name=name, daemon=True)
+
+    def start(self):
+        self._t.start()
+        return self
+
+    def put(self, event):
+        with self._cv:
+            heapq.heappush(self._heap, (event["play_time"], next(self._n), event))
+            self._cv.notify()
+
+    def clear(self):
+        with self._cv:
+            self._heap.clear()
+
+    def stop(self):
+        with self._cv:
+            self._stop = True
+            self._heap.clear()
+            self._cv.notify_all()
+
+    def __len__(self):
+        return len(self._heap)
+
+    def _run(self):
+        _win_timer_begin()
+        _win_boost_thread(1)
+        pc = time.perf_counter
+        while True:
+            far = None
+            with self._cv:
+                if self._stop:
+                    return
+                if not self._heap:
+                    self._cv.wait(0.5)
+                    continue
+                pt = self._heap[0][0]
+                wait = pt - pc()
+                if wait > self.FAR_FUTURE_S:
+                    far = heapq.heappop(self._heap)[2]
+                elif wait > self.SPIN_S + 0.0005:
+                    self._cv.wait(wait - self.SPIN_S)       # ξυπνά νωρίτερα αν μπει πιο κοντινή νότα
+                    continue
+            if far is not None:
+                try:
+                    if self._drop is not None:
+                        self._drop(far)
+                except Exception as e:
+                    print("⚠️ playout drop error:", e)
+                continue
+            while pc() < pt:                                 # τελική προσέγγιση, εκτός lock
+                time.sleep(0)
+            due = []
+            with self._cv:
+                if self._stop:
+                    return
+                now = pc()
+                while self._heap and self._heap[0][0] <= now:
+                    due.append(heapq.heappop(self._heap)[2])
+            for ev in due:
+                try:
+                    self._play(ev)
+                except Exception as e:
+                    print("⚠️ playout error:", e)
+
 
 
 class _BgWriter:
@@ -632,12 +788,13 @@ class ExperimentRecorder:
       sock_arrival_s   : perf_counter τη στιγμή που τα bytes της νότας βγήκαν από το socket (νήμα λήψης, πριν το event loop)
       net_os_ms        : sock_arrival - sender_ts  = δίκτυο + λειτουργικό (+ αποστολή)
       app_ms           : arrival - sock_arrival    = καθυστέρηση μέσα στην εφαρμογή (event loop, parse)·  net_os_ms + app_ms = transit_est_ms
+                         ΠΛΕΟΝ ο προγραμματισμός γίνεται στο νήμα λήψης, άρα το app_ms είναι ~0,2 ms και ΔΕΝ περιλαμβάνει τα κολλήματα του Qt
 
     Στήλες SENT (όλες οι ώρες perf_counter του αποστολέα):
       send_ts_s : πότε χτίστηκε το event (timestamp που πάει στον παραλήπτη)
-      input_ts  : πότε το κύριο νήμα πήρε τη νότα από την ουρά του port
+      input_ts  : πότε το ΝΗΜΑ ΑΠΟΣΤΟΛΗΣ πήρε τη νότα από την ουρά του port (πριν: το κύριο νήμα)
       cb_ts     : πότε έφτασε η νότα από το rtmidi (callback στο νήμα του rtmidi) = "πάτησα το πλήκτρο"
-      done_ts   : πότε επέστρεψε η αποστολή (dispatch_midi_event) στο κύριο νήμα
+      done_ts   : πότε επέστρεψε η αποστολή (dispatch_midi_event) στο νήμα αποστολής
       => αναμονή για το κύριο νήμα = input_ts - cb_ts · χτίσιμο event = send_ts_s - input_ts ·
          αποστολή = done_ts - send_ts_s · πλήκτρο -> αποστολή = done_ts - cb_ts
     """
@@ -890,7 +1047,7 @@ BUFFER_MAX_MS = 100         # άνω όριο του slider
 PLAYBACK_FROM_PRESS_TS = False  # True: ο παραλήπτης παίζει με βάση την ώρα που πάτησα το πλήκτρο (rtmidi callback), όχι την ώρα που έφτασε η νότα στο κύριο νήμα
 ADAPTIVE_BUFFER = True      # leaky max: το buffer ανεβαίνει όταν μια νότα έρθει αργά και χαλαρώνει σιγά-σιγά
 RELAX_MS_PER_S = 10         # πόσα ms/δευτερόλεπτο "χαλαρώνει" το επιπλέον buffer (πρέπει να είναι << 1000)
-MAX_EXTRA_MS = 100          # ανώτατο επιπλέον buffer πάνω από τη βάση
+MAX_EXTRA_MS = 40           # ανώτατο επιπλέον buffer πάνω από τη βάση
 SYNC_RECENT = 20           # στατιστικά latency για τα τελευταία 20 sync (~1 λεπτό)
 SYNC_WINDOW = 8            # πόσα sync (×3 s) κοιτάμε για το δείγμα με το μικρότερο RTT
 
@@ -973,6 +1130,7 @@ def safe_close_port(port, label=""):
 
 _open_inputs = {}   # real_name -> mido input port (μένουν ανοιχτά για όλη τη ζωή της εφαρμογής)
 _input_stamp_q = {}  # id(port) -> deque[(cb_ts, msg)]: τα μηνύματα με την ώρα που έφτασαν από το rtmidi
+_input_wake = threading.Event()   # το callback του rtmidi ξυπνά το νήμα αποστολής (_midi_send_loop) αμέσως
 
 
 def _install_stamper(port):
@@ -981,8 +1139,9 @@ def _install_stamper(port):
     q = deque()
     _input_stamp_q[id(port)] = q
 
-    def _cb(msg, _q=q, _clock=time.perf_counter):
+    def _cb(msg, _q=q, _clock=time.perf_counter, _wake=_input_wake):
         _q.append((_clock(), msg))
+        _wake.set()
     port.callback = _cb
     return q
 
@@ -1544,6 +1703,17 @@ class RoomWindow(QWidget):
         self.piano_off_timers = {}  # note -> QTimer (optional, prevents singleShot spam)
         self.connected_users = []
         self.midi_seq = 0
+        self._send_lock = threading.RLock()     # midi_seq + αποστολή: το νήμα αποστολής και το GUI πιάνο δεν πρέπει να μπλέκονται
+        self._sched_lock = threading.RLock()    # κατάσταση του buffer/adaptive: νήμα λήψης + κύριο νήμα
+        self.last_noteon_playtime = {}
+        self._ui_events = deque()               # νήμα αποστολής -> κύριο νήμα (UI feedback, αποσύνδεση συσκευής)
+        self._disc_posted = set()
+        self._sender_stop = False
+        self._loop_tid = threading.get_ident()
+        try:
+            self._loop = asyncio.get_event_loop()
+        except Exception:
+            self._loop = None
         self.p2p_peers = {}                 # χρήστης -> P2PPeer
         self.p2p_sid = uuid.uuid4().hex[:8] # αναγνωριστικό της συνεδρίας μου (ώστε τα seq να μην συγκρούονται μετά από rejoin)
         self._dedup = set()
@@ -1563,14 +1733,11 @@ class RoomWindow(QWidget):
         self.midi_inputs = []  # list of (stream_id, mido_input_port)
         self.stream_devices = {}  # stream_id -> device name
         self.clock_offset_from_peer = {}
-        self.remote_midi_queue = []
         self.remote_playback_delay = 0.005  # 5 ms
         self.peer_jitter = {}
         self.rtt_samples = {}
-        self.remote_playback_timer = QtCore.QTimer()
-        self.remote_playback_timer.setTimerType(QtCore.Qt.PreciseTimer)   # όχι Coarse: η νότα να παίζει στην ώρα της
-        self.remote_playback_timer.timeout.connect(self.process_remote_midi_queue)
-        self.remote_playback_timer.start(2)
+        # Αναπαραγωγή σε δικό της νήμα (όχι QTimer του κύριου νήματος): οι νότες παίζουν στην ώρα τους ακόμα κι αν το Qt κολλήσει
+        self._playout = PlayoutThread(self._play_remote_event, self._drop_far_event).start()
         self.server_clock_offset = 0.0  # διαφορά τοπικού ρολογιού από τον server
         self.server_rtt_samples = []  # για jitter measurement
         # server latency statistics (one-way = RTT/2): since joining the room and over the last SYNC_RECENT syncs
@@ -1593,8 +1760,10 @@ class RoomWindow(QWidget):
         # Poll MIDI input
         self.timer = QtCore.QTimer()
         self.timer.setTimerType(QtCore.Qt.PreciseTimer)
-        self.timer.timeout.connect(self.poll_midi_input)
-        self.timer.start(1)
+        self.timer.timeout.connect(self.poll_midi_input)     # πλέον μόνο UI feedback/αποσύνδεση (η αποστολή είναι στο νήμα)
+        self.timer.start(4)
+        self._sender_t = threading.Thread(target=self._midi_send_loop, name="midirooms-sender", daemon=True)
+        self._sender_t.start()
         self.ping_timer = QtCore.QTimer()
         self.ping_timer.timeout.connect(lambda: asyncio.ensure_future(self.send_ping()))
         self.ping_timer.start(3000)  # every 3 seconds
@@ -1828,6 +1997,49 @@ class RoomWindow(QWidget):
         if self.server_clock_offset == 0.0:
             return time.perf_counter(), "none"
         return sender_ts_server - self.server_clock_offset, "server"
+
+    def _p2p_fast(self, peer, ev):
+        """ΝΗΜΑ ΛΗΨΗΣ (tcp-rx): κάθε νέο event από TCP P2P περνά από εδώ αμέσως μόλις διαβαστεί από το socket, πριν το
+        event loop του Qt. Προγραμματίζει τη νότα (play_time, buffer, adaptive) και τη δίνει στο PlayoutThread, ώστε ένα
+        κόλλημα του κύριου νήματος να μη τη καθυστερεί. Επιστρέφει False αν δεν τη χειρίστηκε (τότε την παίρνει το
+        κανονικό μονοπάτι). Το UI (log, πιάνο, recording) γίνεται πάντα στο κύριο νήμα, από το on_midi_message."""
+        if self._left or not isinstance(ev, dict):
+            return False
+        user = ev.get("user")
+        if user == self.main_app.username:
+            return False
+        mt = ev.get("type")
+        if mt not in ("note_on", "note_off") and mt not in CHANNEL_MSG_FIELDS:
+            return False
+        link = peer.link
+        if link is None:
+            return False
+        try:
+            off = link.peer_offset
+            rtt = link.peer_rtt
+        except Exception:
+            return False
+        ev["_via"] = "p2p"
+        if off is not None:
+            ev["_peer_off"] = off
+            if rtt is not None:
+                ev["_peer_rtt"] = rtt
+        ev["_from_network"] = True
+        seq = ev.get("seq")
+        if ev.get("tcp_midi") and seq is not None:
+            dk = (user, ev.get("sid"), ev.get("stream"), seq)
+            with self._sched_lock:
+                if dk in self._dedup:
+                    return False
+                self._dedup.add(dk)
+                self._dedup_q.append(dk)
+                if len(self._dedup_q) > 8192:
+                    self._dedup.discard(self._dedup_q.popleft())
+        try:
+            return bool(self._schedule_remote(ev))
+        except Exception as e:
+            print("⚠️ fast path error:", e)
+            return False
 
     def _p2p_deliver(self, peer, ev):
         ev["_via"] = "p2p"
@@ -2143,7 +2355,8 @@ class RoomWindow(QWidget):
                                  deliver=lambda ev: self._p2p_deliver(peer, ev),
                                  on_broken=lambda pending: self._p2p_broken(peer, pending),
                                  max_age=P2P_MAX_ACK_AGE_S,
-                                 on_clock=lambda rtt, off: self._p2p_clock_log(peer, rtt, off))
+                                 on_clock=lambda rtt, off: self._p2p_clock_log(peer, rtt, off),
+                                 fast_deliver=lambda ev: self._p2p_fast(peer, ev))
         peer.link = link
         link.start()
         peer.state = "up"
@@ -2172,7 +2385,7 @@ class RoomWindow(QWidget):
         users = self.connected_users or []
         up = []
         if self.p2p_active():
-            for u, p in self.p2p_peers.items():
+            for u, p in list(self.p2p_peers.items()):          # snapshot: καλείται και από το νήμα αποστολής
                 if p.state == "up" and p.link is not None and not p.link.broken and (not users or u in users):
                     p.link.send(ev)
                     up.append(u)
@@ -2181,7 +2394,18 @@ class RoomWindow(QWidget):
         rest = [u for u in users if u != me and u not in up]
         if (not users or rest) and self.main_app.ws:
             payload = ev if not up else {**ev, "exclude": up}
-            asyncio.get_event_loop().create_task(self.main_app.ws.send(json.dumps(payload)))
+            self._ws_send_threadsafe(payload)
+
+    def _ws_send_threadsafe(self, payload):
+        """Στέλνει στον server μέσω WebSocket από οποιοδήποτε νήμα (το websocket ανήκει στο event loop)."""
+        ws = self.main_app.ws
+        if not ws:
+            return
+        text = json.dumps(payload)
+        if threading.get_ident() == self._loop_tid or self._loop is None:
+            asyncio.ensure_future(ws.send(text))
+        else:
+            self._loop.call_soon_threadsafe(lambda: asyncio.ensure_future(ws.send(text)))
 
     def send_to_room(self, payload: dict):
         """Στέλνει message σε όλους στο δωμάτιο μέσω WebSocket (TCP)."""
@@ -2557,7 +2781,12 @@ class RoomWindow(QWidget):
                 getattr(self, _t).stop()
             except Exception:
                 pass
-        self.remote_midi_queue.clear()
+        try:
+            self._sender_stop = True
+            _input_wake.set()
+            self._playout.stop()
+        except Exception:
+            pass
 
         if self.main_app.ws:
             asyncio.get_event_loop().create_task(
@@ -2668,54 +2897,85 @@ class RoomWindow(QWidget):
         print(f"🟢 {self.main_app.username} joined room '{self.room_name}' (TCP mode)")
 
     @spanned("poll_local_midi")
-    def poll_midi_input(self):
+    def _midi_send_loop(self):
+        """ΝΗΜΑ ΑΠΟΣΤΟΛΗΣ: ξυπνά αμέσως όταν ο rtmidi δώσει μήνυμα (_input_wake), παίρνει τις νότες από τα ports, χτίζει τα
+        events και τα στέλνει, χωρίς να περιμένει το κύριο νήμα (Qt). Το UI (log, πιάνο, μπάρα) και η αποσύνδεση
+        συσκευής περνούν στο κύριο νήμα μέσω self._ui_events."""
+        _win_timer_begin()
+        _win_boost_thread(1)
+        while not self._sender_stop:
+            _input_wake.wait(0.05)          # το timeout είναι δίχτυ ασφαλείας (π.χ. port χωρίς stamper)
+            _input_wake.clear()
+            if self._sender_stop:
+                return
+            try:
+                self._send_pending_midi()
+            except Exception as e:
+                print(f"⚠️ midi sender error: {e}")
+
+    def _send_pending_midi(self):
         if not self.midi_inputs:
             return
-        # ΦΑΣΗ 0: παίρνουμε ό,τι μαζεύτηκε στα ports (με την ώρα άφιξης από το rtmidi)
         batch = []          # (stream_id, cb_ts, input_ts, msg)
-        with STALL_WD.span("mi_drain"):
-            for stream_id, inport in list(self.midi_inputs):
-                try:
-                    pending = drain_input(inport)
-                    input_ts = time.perf_counter()
-                except Exception as e:
-                    print(f"⚠️ MIDI input disconnected: {stream_id}: {e}")
-
-                    safe_close_port(inport, stream_id)
-
-                    lost_dev = self.stream_devices.get(stream_id)
-
-                    self.midi_inputs = [
-                        (sid, port) for sid, port in self.midi_inputs if sid != stream_id
-                    ]
-
-                    self.stream_devices.pop(stream_id, None)
-
-                    # αφαίρεσε από failed_inputs ώστε το hotplug να μπορεί να την ξανανοίξει
-                    if lost_dev:
-                        self.failed_inputs.discard(lost_dev.lower())
-                        print(f"🔌 Device disconnected: {lost_dev} — waiting for it to reconnect")
-                        self.log_manager.log("DEVICE",f"⚠️ MIDI device disconnected: {lost_dev} — waiting for reconnect...")
-                        if getattr(self.main_app, "port_manager_dialog", None):
-                            self.main_app.port_manager_dialog.refresh_table()
-                        # ξεκίνα αυτόματη ασύγχρονη επαναφορά
-                        QtCore.QTimer.singleShot(
-                            3000, lambda d=lost_dev: self.try_reopen_device(d)
-                        )
-
-                    continue
-                for cb_ts, msg in pending:
-                    batch.append((stream_id, cb_ts, input_ts, msg))
+        for stream_id, inport in list(self.midi_inputs):
+            try:
+                pending = drain_input(inport)
+                input_ts = time.perf_counter()
+            except Exception as e:
+                if id(inport) not in self._disc_posted:        # μία φορά ανά port, μέχρι να το χειριστεί το κύριο νήμα
+                    self._disc_posted.add(id(inport))
+                    self._ui_events.append(("disconnect", stream_id, inport, e))
+                continue
+            for cb_ts, msg in pending:
+                batch.append((stream_id, cb_ts, input_ts, msg))
         if not batch:
             return
         me = self.main_app.username
-        # ΦΑΣΗ 1: πρώτα η αποστολή (η διαδρομή της νότας προς τους άλλους), μετά οτιδήποτε τοπικό
-        with STALL_WD.span("mi_send"):
-            for stream_id, cb_ts, input_ts, msg in batch:
-                self._send_local_midi(me, stream_id, cb_ts, input_ts, msg)
-        # ΦΑΣΗ 2: τοπική απεικόνιση (καταγραφή, log, πιάνο, μπάρα)
-        for stream_id, cb_ts, input_ts, msg in batch:
-            self._local_midi_feedback(me, stream_id, msg)
+        for stream_id, cb_ts, input_ts, msg in batch:           # πρώτα η αποστολή
+            self._send_local_midi(me, stream_id, cb_ts, input_ts, msg)
+        for stream_id, cb_ts, input_ts, msg in batch:           # μετά, στο κύριο νήμα, ό,τι είναι τοπικό
+            self._ui_events.append(("feedback", stream_id, msg))
+
+    def poll_midi_input(self):
+        """ΚΥΡΙΟ ΝΗΜΑ (QTimer): παίρνει από το νήμα αποστολής ό,τι αφορά το UI: απεικόνιση των νοτών και αποσύνδεση συσκευής."""
+        q = self._ui_events
+        n = 0
+        me = self.main_app.username
+        while q and n < 200:
+            item = q.popleft()
+            n += 1
+            if item[0] == "feedback":
+                with STALL_WD.span("mi_feedback"):
+                    self._local_midi_feedback(me, item[1], item[2])
+            elif item[0] == "disconnect":
+                self._handle_input_disconnect(item[1], item[2], item[3])
+
+    def _handle_input_disconnect(self, stream_id, inport, e):
+        print(f"⚠️ MIDI input disconnected: {stream_id}: {e}")
+
+        safe_close_port(inport, stream_id)
+
+        lost_dev = self.stream_devices.get(stream_id)
+
+        self.midi_inputs = [
+            (sid, port) for sid, port in self.midi_inputs if sid != stream_id
+        ]
+
+        self.stream_devices.pop(stream_id, None)
+
+        # αφαίρεσε από failed_inputs ώστε το hotplug να μπορεί να την ξανανοίξει
+        if lost_dev:
+            self.failed_inputs.discard(lost_dev.lower())
+            print(f"🔌 Device disconnected: {lost_dev} — waiting for it to reconnect")
+            self.log_manager.log("DEVICE",f"⚠️ MIDI device disconnected: {lost_dev} — waiting for reconnect...")
+            if getattr(self.main_app, "port_manager_dialog", None):
+                self.main_app.port_manager_dialog.refresh_table()
+            # ξεκίνα αυτόματη ασύγχρονη επαναφορά
+            QtCore.QTimer.singleShot(
+                3000, lambda d=lost_dev: self.try_reopen_device(d)
+            )
+
+        self._disc_posted.discard(id(inport))
 
     def _send_local_midi(self, me, stream_id, cb_ts, input_ts, msg):
         """Στέλνει μια τοπική νότα/μήνυμα καναλιού στους άλλους. Καμία δουλειά GUI εδώ."""
@@ -2728,13 +2988,15 @@ class RoomWindow(QWidget):
             note = getattr(msg, "note", None)
             velocity = getattr(msg, "velocity", None)
             channel = getattr(msg, "channel", 0)
-            self.midi_seq += 1
+            with self._send_lock:
+                self.midi_seq += 1
+                seq = self.midi_seq
             t_build = time.perf_counter()
             stamp = cb_ts if (PLAYBACK_FROM_PRESS_TS and cb_ts is not None) else t_build
             midi_event = {
                 "user": me,
                 "stream": stream_id,
-                "seq": self.midi_seq,
+                "seq": seq,
                 "timestamp": stamp + self.server_clock_offset,
                 "input_ts": input_ts,
                 "note": note,
@@ -2745,7 +3007,7 @@ class RoomWindow(QWidget):
                 "tcp_midi": True,  # flag για τον server να το κάνει relay
             }
             self.dispatch_midi_event(midi_event)
-            self.exp.log_sent(self.midi_seq, stream_id, msg.type, channel, note, velocity,
+            self.exp.log_sent(seq, stream_id, msg.type, channel, note, velocity,
                               t_build, input_ts, cb_ts, time.perf_counter())
         elif msg.type in CHANNEL_MSG_FIELDS:
             # program change / CC / pitch bend / aftertouch: κρατούν το κανάλι και το όργανο
@@ -2756,11 +3018,13 @@ class RoomWindow(QWidget):
                 user=me, stream=stream_id, msg_type=msg.type,
                 channel=getattr(msg, "channel", 0), extra=params)
             if self.main_app.ws:
-                self.midi_seq += 1
+                with self._send_lock:
+                    self.midi_seq += 1
+                    seq = self.midi_seq
                 ev = {
                     "user": me,
                     "stream": stream_id,
-                    "seq": self.midi_seq,
+                    "seq": seq,
                     "timestamp": time.perf_counter() + self.server_clock_offset,
                     "type": msg.type,
                     "channel": getattr(msg, "channel", 0),
@@ -2960,7 +3224,7 @@ class RoomWindow(QWidget):
                 return
 
             # Διπλότυπα: το ίδιο event μπορεί να φτάσει και P2P και από τον server (π.χ. στο fallback)
-            if data.get("tcp_midi") and data.get("seq") is not None:
+            if data.get("tcp_midi") and data.get("seq") is not None and not data.get("_fast"):
                 dk = (data.get("user"), data.get("sid"), data.get("stream"), data.get("seq"))
                 if dk in self._dedup:
                     return
@@ -2997,15 +3261,8 @@ class RoomWindow(QWidget):
                 params = data.get("params") or {}
                 self.record_midi_event(user=user, stream=stream, msg_type=msg_type,
                                        channel=ch, extra=params)
-                sender_ts_server = data.get("timestamp", time.perf_counter())
-                sender_ts_local, off_src = self._sender_ts_local(data, sender_ts_server)
-                jitter_s = self.peer_jitter.get("_server", 0.005)
-                play_time = self._compute_play_time(sender_ts_local)
-                self.remote_midi_queue.append({
-                    "play_time": play_time, "user": user, "stream": stream,
-                    "type": msg_type, "channel": ch, "params": params,
-                })
-                self.remote_midi_queue.sort(key=lambda e: e["play_time"])
+                if not data.get("_fast"):          # αλλιώς το έχει ήδη προγραμματίσει το νήμα λήψης
+                    self._schedule_remote(data)
                 return
 
             self.record_midi_event(
@@ -3024,74 +3281,8 @@ class RoomWindow(QWidget):
                 if velocity is not None and msg_type == "note_on":
                     self.bump_velocity_bar(user, velocity)
 
-                sender_ts_server = data.get("timestamp", time.perf_counter())
-                sender_ts_local, off_src = self._sender_ts_local(data, sender_ts_server)
-
-                jitter_s = self.peer_jitter.get("_server", 0.005)
-                play_time = self._compute_play_time(sender_ts_local)
-                exp_rec = None
-                if self.exp.active:
-                    arrival = self._last_arrival
-                    transit_ms = (arrival - sender_ts_local) * 1000.0
-                    delay_ms = (self.buffer_base_s + self.buffer_extra_s) * 1000.0     # buffer που εφαρμόστηκε (μετά την ανύψωση)
-                    pre_delay_ms = self._last_pre_delay_s * 1000.0                    # buffer πριν την ανύψωση
-                    exp_rec = {
-                        "late": int(self._last_late),
-                        "seq": seq, "user": user, "stream": stream, "type": msg_type,
-                        "ch": ch, "note": note, "vel": effective_velocity,
-                        "arrival_s": f"{arrival:.6f}", "sender_ts_s": f"{sender_ts_local:.6f}",
-                        "transit_est_ms": f"{transit_ms:.3f}",
-                        "buf_base_ms": f"{self.buffer_base_s * 1000.0:.1f}",
-                        "buf_extra_ms": f"{self.buffer_extra_s * 1000.0:.1f}",
-                        "delay_ms": f"{delay_ms:.1f}",
-                        "slack_ms": f"{pre_delay_ms - transit_ms:.3f}",
-                        "play_time_s": f"{play_time:.6f}",
-                        "adaptive": int(self.adaptive_buffer),
-                        "server_offset_ms": f"{self.server_clock_offset * 1000.0:.2f}",
-                        "server_jitter_ms": f"{self.peer_jitter.get('_server', 0.0) * 1000.0:.2f}",
-                        "status": "nosync" if off_src == "none" else "ok",
-                        "offset_src": off_src,
-                        "peer_offset_ms": "" if data.get("_peer_off") is None else f"{data['_peer_off'] * 1000.0:.2f}",
-                        "via": data.get("_via", "relay"),
-                        "loop_lag_ms": f"{STALL_WD.lag_ms():.1f}",   # πόση ώρα το κύριο νήμα δεν είχε τρέξει (StallWatchdog)
-                    }
-                    if data.get("_peer_rtt") is not None:
-                        exp_rec["peer_rtt_ms"] = f"{data['_peer_rtt'] * 1000.0:.3f}"
-                    sock_ts = data.get("_sock_ts")
-                    if sock_ts is not None:
-                        exp_rec["sock_arrival_s"] = f"{sock_ts:.6f}"
-                        exp_rec["net_os_ms"] = f"{(sock_ts - sender_ts_local) * 1000.0:.3f}"
-                        exp_rec["app_ms"] = f"{(arrival - sock_ts) * 1000.0:.3f}"
-                if DEBUG_CALC_PRINT:
-                    print(f"CALC ts_server={sender_ts_server:.1f} my_offset={self.server_clock_offset:.1f} play_time={play_time:.1f} now={time.perf_counter():.1f} diff={play_time-time.perf_counter():.3f}")
-                is_noteoff = (msg_type == "note_off" or
-                              (msg_type == "note_on" and effective_velocity == 0))
-
-                if not hasattr(self, "last_noteon_playtime"):
-                    self.last_noteon_playtime = {}
-
-                key_note = (user, stream, ch, note)
-
-                if is_noteoff:
-                    # εγγύηση: note_off ΠΟΤΕ πριν το note_on του ίδιου note
-                    last_on = self.last_noteon_playtime.get(key_note, 0.0)
-                    if play_time <= last_on:
-                        play_time = last_on + 0.001  # 1ms μετά το note_on
-                else:
-                    self.last_noteon_playtime[key_note] = play_time
-
-                self.remote_midi_queue.append({
-                    "play_time": play_time,
-                    "user": user,
-                    "stream": stream,
-                    "type": msg_type,
-                    "note": note,
-                    "velocity": effective_velocity,
-                    "channel": ch,
-                    "_rec": exp_rec,
-                })
-
-                self.remote_midi_queue.sort(key=lambda e: e["play_time"])
+                if not data.get("_fast"):          # αλλιώς το έχει ήδη προγραμματίσει το νήμα λήψης
+                    self._schedule_remote(data)
             # --- GUI Piano highlight ---
             self.log_manager.log(None, f"{user}/{stream}: {msg_type} note={note} vel={velocity}", peer=user)
             if hasattr(self, "piano"):
@@ -3184,84 +3375,165 @@ class RoomWindow(QWidget):
             play_time = max(sender_ts_local + self.buffer_base_s + self.buffer_extra_s, now + 0.002)
         return play_time
 
-    @spanned("play_queue")
-    def process_remote_midi_queue(self):
-        if not self.remote_midi_queue:
-            return
+    def _schedule_remote(self, data):
+        """Προγραμματίζει μια απομακρυσμένη νότα / μήνυμα καναλιού: play_time (βάση + adaptive buffer), εγγραφή για το
+        experiment CSV, και παράδοση στο PlayoutThread. ΔΕΝ αγγίζει το UI: τρέχει στο νήμα λήψης (fast path) ή στο
+        κύριο νήμα (relay από server). Επιστρέφει True αν προγραμματίστηκε."""
+        user = data.get("user", "Unknown")
+        stream = data.get("stream", "kbd1")
+        seq = data.get("seq")
+        msg_type = data.get("type")
+        ch = data.get("channel", 0)
+        try:
+            ch = max(0, min(15, int(ch)))
+        except (TypeError, ValueError):
+            ch = 0
 
-        now = time.perf_counter()
-        # πέτα "δηλητηριασμένες" νότες (play_time πολύ μακριά = offset δεν είχε συγχρονιστεί)
-        while self.remote_midi_queue and (self.remote_midi_queue[0]["play_time"] - now) > 5.0:
-            dropped = self.remote_midi_queue.pop(0)
-            if dropped.get("_rec"):
-                dropped["_rec"]["status"] = "dropped_far_future"
-                self.exp.log_received(dropped["_rec"])
-        if not self.remote_midi_queue:
-            return
+        if msg_type in CHANNEL_MSG_FIELDS:
+            params = data.get("params") or {}
+            with self._sched_lock:
+                sender_ts_server = data.get("timestamp", time.perf_counter())
+                sender_ts_local, off_src = self._sender_ts_local(data, sender_ts_server)
+                play_time = self._compute_play_time(sender_ts_local)
+            self._playout.put({
+                "play_time": play_time, "user": user, "stream": stream,
+                "type": msg_type, "channel": ch, "params": params,
+            })
+            return True
 
-        ready = []
-        while self.remote_midi_queue and self.remote_midi_queue[0]["play_time"] <= now:
-            ready.append(self.remote_midi_queue.pop(0))
+        note = data.get("note")
+        if note is None:
+            return False
+        velocity = data.get("velocity")
+        effective_velocity = velocity if velocity is not None else 0
+        with self._sched_lock:
+            sender_ts_server = data.get("timestamp", time.perf_counter())
+            sender_ts_local, off_src = self._sender_ts_local(data, sender_ts_server)
+            play_time = self._compute_play_time(sender_ts_local)
+            exp_rec = None
+            if self.exp.active:
+                arrival = self._last_arrival
+                transit_ms = (arrival - sender_ts_local) * 1000.0
+                delay_ms = (self.buffer_base_s + self.buffer_extra_s) * 1000.0     # buffer που εφαρμόστηκε (μετά την ανύψωση)
+                pre_delay_ms = self._last_pre_delay_s * 1000.0                    # buffer πριν την ανύψωση
+                exp_rec = {
+                    "late": int(self._last_late),
+                    "seq": seq, "user": user, "stream": stream, "type": msg_type,
+                    "ch": ch, "note": note, "vel": effective_velocity,
+                    "arrival_s": f"{arrival:.6f}", "sender_ts_s": f"{sender_ts_local:.6f}",
+                    "transit_est_ms": f"{transit_ms:.3f}",
+                    "buf_base_ms": f"{self.buffer_base_s * 1000.0:.1f}",
+                    "buf_extra_ms": f"{self.buffer_extra_s * 1000.0:.1f}",
+                    "delay_ms": f"{delay_ms:.1f}",
+                    "slack_ms": f"{pre_delay_ms - transit_ms:.3f}",
+                    "play_time_s": f"{play_time:.6f}",
+                    "adaptive": int(self.adaptive_buffer),
+                    "server_offset_ms": f"{self.server_clock_offset * 1000.0:.2f}",
+                    "server_jitter_ms": f"{self.peer_jitter.get('_server', 0.0) * 1000.0:.2f}",
+                    "status": "nosync" if off_src == "none" else "ok",
+                    "offset_src": off_src,
+                    "peer_offset_ms": "" if data.get("_peer_off") is None else f"{data['_peer_off'] * 1000.0:.2f}",
+                    "via": data.get("_via", "relay"),
+                    "loop_lag_ms": f"{STALL_WD.lag_ms():.1f}",   # πόση ώρα το κύριο νήμα δεν είχε τρέξει (StallWatchdog)
+                }
+                if data.get("_peer_rtt") is not None:
+                    exp_rec["peer_rtt_ms"] = f"{data['_peer_rtt'] * 1000.0:.3f}"
+                sock_ts = data.get("_sock_ts")
+                if sock_ts is not None:
+                    exp_rec["sock_arrival_s"] = f"{sock_ts:.6f}"
+                    exp_rec["net_os_ms"] = f"{(sock_ts - sender_ts_local) * 1000.0:.3f}"
+                    exp_rec["app_ms"] = f"{(arrival - sock_ts) * 1000.0:.3f}"
+            is_noteoff = (msg_type == "note_off" or
+                          (msg_type == "note_on" and effective_velocity == 0))
+            key_note = (user, stream, ch, note)
+            if is_noteoff:
+                # εγγύηση: note_off ΠΟΤΕ πριν το note_on του ίδιου note
+                last_on = self.last_noteon_playtime.get(key_note, 0.0)
+                if play_time <= last_on:
+                    play_time = last_on + 0.001  # 1ms μετά το note_on
+            else:
+                self.last_noteon_playtime[key_note] = play_time
+        self._playout.put({
+            "play_time": play_time,
+            "user": user,
+            "stream": stream,
+            "type": msg_type,
+            "note": note,
+            "velocity": effective_velocity,
+            "channel": ch,
+            "_rec": exp_rec,
+        })
+        return True
 
-        for event in ready:
-            actual_play_ts = time.perf_counter()
-            user = event["user"]
-            stream = event["stream"]
-            msg_type = event["type"]
-            send_ms_val = None
-            bridge_q_val = ""
+    def _drop_far_event(self, dropped):
+        """PlayoutThread: νότα με play_time πολύ μακριά στο μέλλον (offset χωρίς συγχρονισμό): πετιέται."""
+        if dropped.get("_rec"):
+            dropped["_rec"]["status"] = "dropped_far_future"
+            self.exp.log_received(dropped["_rec"])
+
+    def _play_remote_event(self, event):
+        """PlayoutThread: παίζει μία νότα τη στιγμή του play_time (στέλνει στη virtual θύρα του bridge)."""
+        actual_play_ts = time.perf_counter()
+        user = event["user"]
+        stream = event["stream"]
+        msg_type = event["type"]
+        send_ms_val = None
+        bridge_q_val = ""
+        try:
+            if "params" in event:
+                msg = Message(msg_type, **event["params"])
+            else:
+                msg = Message(msg_type, note=event["note"], velocity=event["velocity"])
+
+            route = self.main_app.routing_config.get((user, stream))
+            vmidi_name = None
+            forced = None          # None = κράτα το αρχικό κανάλι του αποστολέα
+            if route:
+                vmidi_name = route.get("vmidi")
+                forced = route.get("channel")
+            msg.channel = (int(forced) - 1) if forced else event.get("channel", 0)
+
+            if vmidi_name and getattr(self.main_app, "vmidi", None):
+                b = msg.bytes()
+                hex_bytes = " ".join(f"{x:02X}" for x in b)
+                _t_send0 = time.perf_counter()
+                bridge_q_val = self.main_app.vmidi.queue_len()
+                self.main_app.vmidi.send_hex_async(vmidi_name, hex_bytes)   # δεν περιμένει το exe
+                send_ms_val = (time.perf_counter() - _t_send0) * 1000.0     # πλέον = χρόνος εισαγωγής στην ουρά
+                _BgWriter.get().print(f"SEND→BRIDGE port={vmidi_name} hex={hex_bytes} q={bridge_q_val}")
+            else:
+                print(
+                    f"NO SEND: vmidi_name={vmidi_name} vmidi_obj={getattr(self.main_app, 'vmidi', None) is not None}")
+
+        except Exception as e:
+            print("⚠️ Scheduled MIDI playback error:", e)
+
+        rec = event.get("_rec")
+        if rec is not None:
             try:
-                if "params" in event:
-                    msg = Message(msg_type, **event["params"])
-                else:
-                    msg = Message(msg_type, note=event["note"], velocity=event["velocity"])
-
-                route = self.main_app.routing_config.get((user, stream))
-                vmidi_name = None
-                forced = None          # None = κράτα το αρχικό κανάλι του αποστολέα
-                if route:
-                    vmidi_name = route.get("vmidi")
-                    forced = route.get("channel")
-                msg.channel = (int(forced) - 1) if forced else event.get("channel", 0)
-
-                if vmidi_name and getattr(self.main_app, "vmidi", None):
-                    b = msg.bytes()
-                    hex_bytes = " ".join(f"{x:02X}" for x in b)
-                    _t_send0 = time.perf_counter()
-                    bridge_q_val = self.main_app.vmidi.queue_len()
-                    self.main_app.vmidi.send_hex_async(vmidi_name, hex_bytes)   # δεν περιμένει το exe
-                    send_ms_val = (time.perf_counter() - _t_send0) * 1000.0     # πλέον = χρόνος εισαγωγής στην ουρά
-                    _BgWriter.get().print(f"SEND→BRIDGE port={vmidi_name} hex={hex_bytes} q={bridge_q_val}")
-                else:
-                    print(
-                        f"NO SEND: vmidi_name={vmidi_name} vmidi_obj={getattr(self.main_app, 'vmidi', None) is not None}")
-
+                lateness_ms = (actual_play_ts - event["play_time"]) * 1000.0
+                delay_ms = float(rec["delay_ms"])
+                transit_ms = float(rec["transit_est_ms"])
+                rec["played_s"] = f"{actual_play_ts:.6f}"
+                rec["lateness_ms"] = f"{lateness_ms:.3f}"
+                rec["send_ms"] = "" if send_ms_val is None else f"{send_ms_val:.3f}"
+                rec["bridge_q"] = bridge_q_val
+                rec["eff_delay_ms"] = f"{max(delay_ms, transit_ms + 2.0) + lateness_ms:.3f}"
+                self.exp.log_received(rec)
             except Exception as e:
-                print("⚠️ Scheduled MIDI playback error:", e)
+                print("⚠️ experiment log error:", e)
 
-            rec = event.get("_rec")
-            if rec is not None:
-                try:
-                    lateness_ms = (actual_play_ts - event["play_time"]) * 1000.0
-                    delay_ms = float(rec["delay_ms"])
-                    transit_ms = float(rec["transit_est_ms"])
-                    rec["played_s"] = f"{actual_play_ts:.6f}"
-                    rec["lateness_ms"] = f"{lateness_ms:.3f}"
-                    rec["send_ms"] = "" if send_ms_val is None else f"{send_ms_val:.3f}"
-                    rec["bridge_q"] = bridge_q_val
-                    rec["eff_delay_ms"] = f"{max(delay_ms, transit_ms + 2.0) + lateness_ms:.3f}"
-                    self.exp.log_received(rec)
-                except Exception as e:
-                    print("⚠️ experiment log error:", e)
     @spanned("send_midi_gui")
     def send_midi(self, note, velocity):
         if not self.main_app.ws:
             return
-        self.midi_seq += 1
+        with self._send_lock:
+            self.midi_seq += 1
+            seq = self.midi_seq
         midi_event = {
             "user": self.main_app.username,
             "stream": "gui",
-            "seq": self.midi_seq,
+            "seq": seq,
             "timestamp": time.perf_counter() + self.server_clock_offset,
             "note": note,
             "velocity": velocity,
@@ -3270,7 +3542,7 @@ class RoomWindow(QWidget):
             "tcp_midi": True,
         }
         msg_type = "note_on" if velocity > 0 else "note_off"
-        self.exp.log_sent(self.midi_seq, "gui", msg_type, 0, note, velocity,
+        self.exp.log_sent(seq, "gui", msg_type, 0, note, velocity,
                           midi_event["timestamp"] - self.server_clock_offset)
         self.log_manager.log("MY_MIDI", f"{self.main_app.username}/gui: {msg_type} note={note} vel={velocity}")
         self.dispatch_midi_event(midi_event)

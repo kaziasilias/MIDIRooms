@@ -205,6 +205,10 @@ class ThreadedStream:
         self._closed = False
         self._wbuf = bytearray()
         self._flush_handle = None
+        self._wlock = threading.Lock()           # η write() καλείται και από άλλα νήματα (νήμα αποστολής)
+        self._loop_tid = threading.get_ident()   # το νήμα του event loop (εκεί δημιουργείται το stream)
+        self.thread_safe_write = True
+        self.fast_cb = None                      # fast_cb(line_bytes, t): καλείται στο ΝΗΜΑ ΛΗΨΗΣ, πριν περάσει η γραμμή από το event loop
         self._thread = threading.Thread(target=self._rx_loop, name="tcp-rx", daemon=True)
 
     def start(self):
@@ -243,6 +247,12 @@ class ThreadedStream:
                     if i < 0:
                         break
                     line, buf = buf[:i + 1], buf[i + 1:]
+                    cb = self.fast_cb
+                    if cb is not None:
+                        try:
+                            cb(line, t)
+                        except Exception as e:      # ό,τι και να γίνει εδώ, η γραμμή συνεχίζει κανονικά προς το event loop
+                            print("⚠️ tcp-rx fast_cb error:", e)
                     self._post((line, t))
         finally:
             self._post((None, self.now()))
@@ -257,40 +267,76 @@ class ThreadedStream:
 
     # ---------- αποστολή (στο κύριο νήμα) ----------
     def write(self, data):
+        """Ασφαλής από οποιοδήποτε νήμα: το lock κρατά τις γραμμές ολόκληρες (να μη μπλέκονται event και ack)."""
         if self._closed:
             return
-        if self._wbuf:
-            self._wbuf += data
-            return
-        try:
-            n = self.sock.send(data)
-        except (BlockingIOError, InterruptedError):
-            n = 0
-        except OSError:
-            self._fail()
-            return
-        if n < len(data):
-            self._wbuf += data[n:]
+        failed = False
+        need_flush = False
+        with self._wlock:
+            if self._wbuf:
+                self._wbuf += data
+                return
+            try:
+                n = self.sock.send(data)
+            except (BlockingIOError, InterruptedError):
+                n = 0
+            except OSError:
+                failed = True
+                n = len(data)
+            if not failed and n < len(data):
+                self._wbuf += data[n:]
+                need_flush = True
+        if failed:
+            self._fail_threadsafe()
+        elif need_flush:
             self._schedule_flush()
 
+    def _on_loop_thread(self):
+        return threading.get_ident() == self._loop_tid
+
     def _schedule_flush(self):
-        if self._flush_handle is None and not self._closed:
+        if self._closed:
+            return
+        if not self._on_loop_thread():             # call_later δεν είναι thread-safe: πέρασέ το στο loop
+            try:
+                self.loop.call_soon_threadsafe(self._schedule_flush)
+            except RuntimeError:
+                pass
+            return
+        if self._flush_handle is None:
             self._flush_handle = self.loop.call_later(0.001, self._flush)
 
     def _flush(self):
         self._flush_handle = None
-        if self._closed or not self._wbuf:
+        if self._closed:
             return
-        try:
-            n = self.sock.send(bytes(self._wbuf))
-        except (BlockingIOError, InterruptedError):
-            n = 0
-        except OSError:
+        failed = False
+        with self._wlock:
+            if not self._wbuf:
+                return
+            try:
+                n = self.sock.send(bytes(self._wbuf))
+            except (BlockingIOError, InterruptedError):
+                n = 0
+            except OSError:
+                failed = True
+                n = 0
+            if not failed:
+                del self._wbuf[:n]
+            more = bool(self._wbuf)
+        if failed:
+            self._fail()
+        elif more:
+            self._schedule_flush()
+
+    def _fail_threadsafe(self):
+        if self._on_loop_thread():
             self._fail()
             return
-        del self._wbuf[:n]
-        if self._wbuf:
-            self._schedule_flush()
+        try:
+            self.loop.call_soon_threadsafe(self._fail)
+        except RuntimeError:
+            pass
 
     def _fail(self):
         self.close()
@@ -351,10 +397,25 @@ class TcpLink:
     CLOCK_WINDOW = 8            # δείγματα από τα οποία κρατιέται αυτό με το μικρότερο RTT
     CLOCK_BURST = 4             # αρχικά αιτήματα, ανά 0.25 s, ώστε να υπάρχει offset αμέσως μετά τη σύνδεση
 
-    def __init__(self, reader, writer, deliver, on_broken=None, max_age=3.0, clock=time.perf_counter, on_clock=None):
+    def __init__(self, reader, writer, deliver, on_broken=None, max_age=3.0, clock=time.perf_counter, on_clock=None,
+                 fast_deliver=None):
         self.reader = reader
         self.writer = writer
         self.deliver = deliver
+        # fast_deliver(ev) -> bool: καλείται στο ΝΗΜΑ ΛΗΨΗΣ (ThreadedStream) για κάθε νέο event, πριν το event loop.
+        # Επιστρέφει True αν το χειρίστηκε (π.χ. το προγραμμάτισε για αναπαραγωγή). Τότε το κανονικό deliver στο
+        # event loop παίρνει το ίδιο event με ev["_fast"] = True και κάνει μόνο ό,τι αφορά το UI.
+        self.fast_deliver = fast_deliver
+        self._fast_last = 0
+        self._fast_done = {}                # seq -> True: events που χειρίστηκε το fast path
+        self._lock = threading.RLock()      # unacked/next_seq: το send() μπορεί να τρέξει από άλλο νήμα
+        self._loop_tid = threading.get_ident()
+        self._loop = None
+        try:
+            self._loop = asyncio.get_event_loop()
+        except Exception:
+            pass
+        self.thread_safe = bool(getattr(writer, "thread_safe_write", False))
         self.on_broken = on_broken
         self.on_clock = on_clock            # callback(rtt_s, offset_s) σε κάθε νέο δείγμα συγχρονισμού ρολογιού
         self.max_age = max_age
@@ -377,19 +438,55 @@ class TcpLink:
     def _write(self, obj):
         self.writer.write((json.dumps(obj, separators=(",", ":")) + "\n").encode())
 
+    def _break_threadsafe(self, reason):
+        """Το _break καλεί callbacks της εφαρμογής (UI): πάντα στο νήμα του event loop."""
+        if threading.get_ident() == self._loop_tid or self._loop is None:
+            self._break(reason)
+            return
+        try:
+            self._loop.call_soon_threadsafe(self._break, reason)
+        except RuntimeError:
+            pass
+
     def send(self, ev):
+        """Μπορεί να κληθεί από οποιοδήποτε νήμα, αν ο writer είναι thread-safe (ThreadedStream)."""
         if self.closed or self.broken:
             return False
-        seq = self.next_seq
-        self.next_seq += 1
-        self.unacked[seq] = [ev, self.now()]
-        self.stats["sent"] += 1
-        try:
-            self._write({"k": "d", "s": seq, "e": ev})
-        except Exception as e:
-            self._break(f"write failed: {e}")
-            return False
+        if not self.thread_safe and threading.get_ident() != self._loop_tid and self._loop is not None:
+            try:
+                self._loop.call_soon_threadsafe(self.send, ev)       # asyncio StreamWriter: μόνο από το νήμα του loop
+            except RuntimeError:
+                return False
+            return True
+        with self._lock:
+            seq = self.next_seq
+            self.next_seq += 1
+            self.unacked[seq] = [ev, self.now()]
+            self.stats["sent"] += 1
+            try:
+                self._write({"k": "d", "s": seq, "e": ev})
+            except Exception as e:
+                self._break_threadsafe(f"write failed: {e}")
+                return False
         return True
+
+    def _fast_rx(self, line, t):
+        """Τρέχει στο νήμα λήψης, αμέσως μόλις έρθει μια γραμμή. Μόνο για events ('d')."""
+        fd = self.fast_deliver
+        if fd is None or self.closed or self.broken or line[:8] != b'{"k":"d"':
+            return
+        try:
+            pkt = json.loads(line)
+        except Exception:
+            return
+        s = pkt.get("s", 0)
+        ev = pkt.get("e")
+        if not isinstance(ev, dict) or s <= self._fast_last:
+            return                                      # διπλότυπο: το χειρίζεται το κανονικό μονοπάτι
+        self._fast_last = s
+        ev["_sock_ts"] = t
+        if fd(ev):
+            self._fast_done[s] = True
 
     def _send_ack(self):
         self._ack_handle = None
@@ -423,6 +520,7 @@ class TcpLink:
                 k = pkt.get("k")
                 if k == "d":
                     s = pkt.get("s", 0)
+                    fast = self._fast_done.pop(s, None)
                     if s <= self.rx_last:
                         self.stats["dups"] += 1
                     else:
@@ -432,17 +530,20 @@ class TcpLink:
                             ev = pkt.get("e")
                             if rx_ts is not None and isinstance(ev, dict):
                                 ev["_sock_ts"] = rx_ts
+                            if fast and isinstance(ev, dict):
+                                ev["_fast"] = True          # ήδη προγραμματισμένο από το νήμα λήψης
                             self.deliver(ev)
                         except Exception as e:
                             print("⚠️ TCP P2P deliver error:", e)
                     self._schedule_ack()
                 elif k == "a":
                     a = pkt.get("a", 0)
-                    for s in [s for s in self.unacked if s <= a]:
-                        ent = self.unacked.pop(s)
-                        self.last_ack = now
-                        rtt = now - ent[1]
-                        self.srtt = rtt if self.srtt is None else 0.875 * self.srtt + 0.125 * rtt
+                    with self._lock:
+                        for s in [s for s in self.unacked if s <= a]:
+                            ent = self.unacked.pop(s)
+                            self.last_ack = now
+                            rtt = now - ent[1]
+                            self.srtt = rtt if self.srtt is None else 0.875 * self.srtt + 0.125 * rtt
                 elif k == "p":              # heartbeat: απάντηση με ack
                     self._schedule_ack()
                 elif k == "ts":             # αίτημα συγχρονισμού ρολογιού: απάντηση αμέσως με το ρολόι μου
@@ -475,8 +576,9 @@ class TcpLink:
             while not self.closed and not self.broken:
                 await asyncio.sleep(0.01)
                 now = self.now()
-                if self.unacked:
-                    first = next(iter(self.unacked.values()))
+                with self._lock:
+                    first = next(iter(self.unacked.values())) if self.unacked else None
+                if first is not None:
                     if now - first[1] > self.max_age:
                         self._break(f"oldest event {1000 * (now - first[1]):.0f} ms without ack")
                         return
@@ -504,17 +606,22 @@ class TcpLink:
 
     def start(self):
         self.last_rx = self.now()
+        if self.fast_deliver is not None and hasattr(self.reader, "fast_cb"):
+            self.reader.fast_cb = self._fast_rx             # από εδώ και πέρα το νήμα λήψης δίνει πρώτο τα events στην εφαρμογή
         self._tasks = [asyncio.ensure_future(self._read_loop()), asyncio.ensure_future(self._watch_loop())]
 
     # ---------- στατιστικά / κατάσταση ----------
     def snapshot(self):
         now = self.now()
-        oldest = (now - next(iter(self.unacked.values()))[1]) * 1000.0 if self.unacked else 0.0
+        with self._lock:
+            n_unacked = len(self.unacked)
+            first = next(iter(self.unacked.values()), None)
+        oldest = (now - first[1]) * 1000.0 if first is not None else 0.0
         try:
             wbuf = self.writer.transport.get_write_buffer_size()
         except Exception:
             wbuf = None
-        return {"unacked": len(self.unacked), "oldest_ms": oldest,
+        return {"unacked": n_unacked, "oldest_ms": oldest,
                 "srtt_ms": None if self.srtt is None else self.srtt * 1000.0,
                 "since_rx_ms": None if self.last_rx is None else (now - self.last_rx) * 1000.0,
                 "since_ack_ms": None if self.last_ack is None else (now - self.last_ack) * 1000.0,
@@ -537,7 +644,8 @@ class TcpLink:
         return min(self.clock_samples, key=lambda x: x[0])[0]
 
     def pending_events(self):
-        return [v[0] for v in self.unacked.values()]
+        with self._lock:
+            return [v[0] for v in self.unacked.values()]
 
     def _shutdown_streams(self):
         for t in self._tasks:
@@ -556,8 +664,9 @@ class TcpLink:
             return
         self.break_info = {**self.snapshot(), "reason": reason}
         self.broken = True
-        pending = [v[0] for v in self.unacked.values()]
-        self.unacked.clear()
+        with self._lock:
+            pending = [v[0] for v in self.unacked.values()]
+            self.unacked.clear()
         self._shutdown_streams()
         if self.on_broken:
             try:

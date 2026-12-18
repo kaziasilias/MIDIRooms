@@ -645,6 +645,18 @@ class PlayoutThread:
         with self._cv:
             self._heap.clear()
 
+    def drop_user(self, user, stream=None):
+        """Πετά τα προγραμματισμένα events ενός χρήστη (και μόνο ενός stream, αν δοθεί), π.χ. όταν σπάσει το link του
+        ή φύγει, ώστε να μη παιχτεί note_on μετά το release των νοτών του. Επιστρέφει πόσα πέταξε."""
+        with self._cv:
+            keep = [it for it in self._heap
+                    if not (it[2].get("user") == user and (stream is None or it[2].get("stream") == stream))]
+            n = len(self._heap) - len(keep)
+            if n:
+                self._heap = keep
+                heapq.heapify(self._heap)
+            return n
+
     def stop(self):
         with self._cv:
             self._stop = True
@@ -804,7 +816,8 @@ class ExperimentRecorder:
                  "play_time_s", "played_s", "lateness_ms", "send_ms", "eff_delay_ms",
                  "adaptive", "server_offset_ms", "server_jitter_ms", "status", "via",
                  "offset_src", "peer_offset_ms", "loop_lag_ms", "bridge_q",
-                 "sock_arrival_s", "net_os_ms", "app_ms", "peer_rtt_ms"]
+                 "sock_arrival_s", "net_os_ms", "app_ms", "peer_rtt_ms",
+                 "bridge_wait_ms", "bridge_send_ms", "bridge_done_s", "bridge_ok", "eff_delay_bridge_ms"]
     SENT_COLS = ["seq", "stream", "type", "ch", "note", "vel", "send_ts_s", "input_ts", "cb_ts", "done_ts"]
 
     def __init__(self):
@@ -1210,6 +1223,35 @@ def resolve_input(dev_name):
     return next((n for n in names if base_name(n) == b), None)
 
 
+class _RecJoin:
+    """Δύο νήματα συμπληρώνουν την ίδια γραμμή του experiment CSV: το PlayoutThread (played_s, lateness_ms, send_ms…)
+    και ο worker του bridge (bridge_*). Η γραμμή γράφεται μία φορά, όταν τελειώσουν και τα δύο."""
+    def __init__(self, rec, log_fn):
+        self.rec = rec
+        self.t_enq = None              # στιγμή εισαγωγής στην ουρά του bridge (το βάζει το send_hex_async)
+        self._log = log_fn
+        self._n = 2
+        self._lock = threading.Lock()
+
+    def part_done(self):
+        with self._lock:
+            self._n -= 1
+            last = (self._n == 0)
+        if not last:
+            return
+        try:
+            r = self.rec
+            # συνολική καθυστέρηση μέχρι να παραδοθεί η νότα στο exe: eff_delay_ms + (πότε πήρε το exe τη νότα − πότε την έπαιξε το playout)
+            if r.get("eff_delay_ms", "") != "" and r.get("bridge_done_s", "") != "" and r.get("played_s", "") != "":
+                r["eff_delay_bridge_ms"] = f"{float(r['eff_delay_ms']) + (float(r['bridge_done_s']) - float(r['played_s'])) * 1000.0:.3f}"
+        except Exception:
+            pass
+        try:
+            self._log(self.rec)
+        except Exception as e:
+            print("⚠️ experiment log error:", e)
+
+
 class VirtualMidiBridge:
     def __init__(self, exe_path: str, extra_args=()):
         self.p = subprocess.Popen(
@@ -1249,12 +1291,14 @@ class VirtualMidiBridge:
             item = self._wq.get()
             if item is None:
                 break
-            kind, name, arg = item
+            kind, name, arg = item[:3]
+            trk = item[3] if len(item) > 3 else None      # _RecJoin της νότας (μόνο για SEND με experiment CSV)
             t0 = time.perf_counter()
+            ok = None
             try:
                 if kind == "send":
                     if name not in self._failed:
-                        self.send_hex(name, arg)
+                        ok = self.send_hex(name, arg)
                 elif kind == "create":
                     if self.create(name, settle=arg):
                         self._failed.discard(name)
@@ -1265,7 +1309,16 @@ class VirtualMidiBridge:
                     self._failed.discard(name)
             except Exception as e:
                 print(f"❌ bridge worker ({kind} {name}): {e}")
-            dt = (time.perf_counter() - t0) * 1000.0
+            t1 = time.perf_counter()
+            if trk is not None:
+                # χρόνοι μέσα στο bridge: αναμονή στην ουρά, κλήση προς το exe (εγγραφή + απάντηση OK), στιγμή ολοκλήρωσης
+                r = trk.rec
+                r["bridge_wait_ms"] = "" if trk.t_enq is None else f"{(t0 - trk.t_enq) * 1000.0:.3f}"
+                r["bridge_send_ms"] = f"{(t1 - t0) * 1000.0:.3f}"
+                r["bridge_done_s"] = f"{t1:.6f}"
+                r["bridge_ok"] = "" if ok is None else int(bool(ok))
+                trk.part_done()
+            dt = (t1 - t0) * 1000.0
             if dt > self._slow_ms:
                 msg = f"BRIDGE_SLOW kind={kind} port={name} took={dt:.1f}ms queue={self._wq.qsize()}"
                 try:
@@ -1283,9 +1336,12 @@ class VirtualMidiBridge:
     def port_failed(self, name: str) -> bool:
         return name in self._failed
 
-    def send_hex_async(self, name: str, hex_bytes: str):
-        """Μπαίνει στην ουρά και επιστρέφει αμέσως (δεν μπλοκάρει το κύριο νήμα)."""
-        self._wq.put(("send", name, hex_bytes))
+    def send_hex_async(self, name: str, hex_bytes: str, trk=None):
+        """Μπαίνει στην ουρά και επιστρέφει αμέσως (δεν μπλοκάρει το κύριο νήμα).
+        trk: προαιρετικό _RecJoin· ο worker συμπληρώνει τα bridge_* πεδία της γραμμής του experiment CSV."""
+        if trk is not None:
+            trk.t_enq = time.perf_counter()
+        self._wq.put(("send", name, hex_bytes, trk))
 
     def create_async(self, name: str, settle: float = 0.2):
         self._wq.put(("create", name, settle))
@@ -1339,7 +1395,7 @@ class VirtualMidiBridge:
             except Exception:
                 pass
 
-        resp = self._cmd(f"CLOSE|{name}")
+        resp = self._cmd(f"CLOSE|{name}", timeout=6.0)     # το exe κρατά 1,3–2,4 s για το remove του port (όπως το CREATE)
         return resp.startswith("OK")
 
     def send_hex(self, name: str, hex_bytes: str) -> bool:
@@ -1718,6 +1774,9 @@ class RoomWindow(QWidget):
         self.p2p_sid = uuid.uuid4().hex[:8] # αναγνωριστικό της συνεδρίας μου (ώστε τα seq να μην συγκρούονται μετά από rejoin)
         self._dedup = set()
         self._dedup_q = deque()
+        self._held_local = set()            # (stream_id, channel, note): νότες που κρατά ο τοπικός χρήστης και έχουν σταλεί (προστατεύεται από το _send_lock)
+        self._sounding = {}                 # (user, stream, vmidi, ch, note) -> True: νότες που ηχούν τώρα στα virtual ports
+        self._snd_lock = threading.Lock()
         self.last_seq_from_peer = {}
         self.add_user_ui(self.main_app.username)  # show myself
         self.ui.muteButton.clicked.connect(self.toggle_local_mute)
@@ -2056,6 +2115,9 @@ class RoomWindow(QWidget):
         """Το link δεν παίρνει ack: τα απλήρωτα events ξαναστέλνονται μέσω server και το ζευγάρι πάει σε relay."""
         peer.state = "failed"
         self._set_user_addr(peer.user, None)
+        if P2P_STRICT:      # τα pending events πετιούνται: ένα note_off τους δεν θα φτάσει, άρα οι νότες του peer σταματούν
+            self._playout.drop_user(peer.user)
+            self._release_sounding(peer.user, reason="P2P link lost")
         info = peer.link.break_info if peer.link is not None and peer.link.break_info else {}
         fmt = lambda v: "-" if v is None else f"{v:.0f}"
         self.log_manager.log("SYSTEM", f"⚠️ P2P link with {peer.user} stopped answering — "
@@ -2074,10 +2136,14 @@ class RoomWindow(QWidget):
     def _p2p_fail(self, peer, reason):
         if peer.state in ("failed", "closed"):
             return
+        was_up = (peer.state == "up")
         if peer.state == "up" and peer.link is not None and not peer.link.broken:
             peer.link.close()
         peer.state = "failed"
         self._set_user_addr(peer.user, None)
+        if P2P_STRICT and was_up:       # χάθηκε link που δούλευε: οι νότες του peer δεν θα πάρουν ποτέ το note_off τους
+            self._playout.drop_user(peer.user)
+            self._release_sounding(peer.user, reason="P2P link lost")
         self.log_manager.log("SYSTEM", f"↪️ P2P with {peer.user} not available ({reason}) — " + ("waiting for P2P (retrying)" if P2P_STRICT else "using the server relay"))
         self._p2p_drop_pc(peer)
         self._p2p_schedule_reconnect(peer)
@@ -2785,6 +2851,7 @@ class RoomWindow(QWidget):
             self._sender_stop = True
             _input_wake.set()
             self._playout.stop()
+            self._release_sounding(reason="leave")      # όσες νότες άλλων ηχούν ακόμα στα virtual ports
         except Exception:
             pass
 
@@ -2952,6 +3019,7 @@ class RoomWindow(QWidget):
 
     def _handle_input_disconnect(self, stream_id, inport, e):
         print(f"⚠️ MIDI input disconnected: {stream_id}: {e}")
+        self._release_held_local(stream_id)         # νότες που κρατούσε η συσκευή: note_off στους άλλους
 
         safe_close_port(inport, stream_id)
 
@@ -2980,14 +3048,26 @@ class RoomWindow(QWidget):
     def _send_local_midi(self, me, stream_id, cb_ts, input_ts, msg):
         """Στέλνει μια τοπική νότα/μήνυμα καναλιού στους άλλους. Καμία δουλειά GUI εδώ."""
         if msg.type in ("note_on", "note_off"):
-            if getattr(msg, "_from_network", False) or self.local_mute:
-                return              # δεν ξαναστέλνουμε ό,τι ήρθε από το δίκτυο / είμαστε muted
-            if not self.main_app.ws:
-                print("⏳ WebSocket not connected, skipping send")
-                return
+            if getattr(msg, "_from_network", False):
+                return              # δεν ξαναστέλνουμε ό,τι ήρθε από το δίκτυο
             note = getattr(msg, "note", None)
             velocity = getattr(msg, "velocity", None)
             channel = getattr(msg, "channel", 0)
+            is_off = (msg.type == "note_off") or (velocity == 0)
+            hkey = (stream_id, channel, note)
+            with self._send_lock:
+                if self.local_mute:
+                    # muted: οι νέες νότες κόβονται, αλλά το note_off μιας νότας που ήδη στάλθηκε περνά,
+                    # αλλιώς ο άλλος θα την άκουγε για πάντα
+                    if not (is_off and hkey in self._held_local):
+                        return
+                if is_off:
+                    self._held_local.discard(hkey)
+                else:
+                    self._held_local.add(hkey)
+            if not self.main_app.ws:
+                print("⏳ WebSocket not connected, skipping send")
+                return
             with self._send_lock:
                 self.midi_seq += 1
                 seq = self.midi_seq
@@ -3417,7 +3497,7 @@ class RoomWindow(QWidget):
                 delay_ms = (self.buffer_base_s + self.buffer_extra_s) * 1000.0     # buffer που εφαρμόστηκε (μετά την ανύψωση)
                 pre_delay_ms = self._last_pre_delay_s * 1000.0                    # buffer πριν την ανύψωση
                 exp_rec = {
-                    "late": int(self._last_late),
+                    "late": int(pre_delay_ms - transit_ms < 0),     # ορισμός της εργασίας: late όταν slack_ms < 0 (το περιθώριο 2 ms του play_time δεν μετρά)
                     "seq": seq, "user": user, "stream": stream, "type": msg_type,
                     "ch": ch, "note": note, "vel": effective_velocity,
                     "arrival_s": f"{arrival:.6f}", "sender_ts_s": f"{sender_ts_local:.6f}",
@@ -3479,6 +3559,8 @@ class RoomWindow(QWidget):
         msg_type = event["type"]
         send_ms_val = None
         bridge_q_val = ""
+        trk = None              # _RecJoin: το bridge συμπληρώνει τα bridge_* και γράφεται η γραμμή του CSV όταν τελειώσουν και τα δύο
+        enqueued = False
         try:
             if "params" in event:
                 msg = Message(msg_type, **event["params"])
@@ -3498,7 +3580,18 @@ class RoomWindow(QWidget):
                 hex_bytes = " ".join(f"{x:02X}" for x in b)
                 _t_send0 = time.perf_counter()
                 bridge_q_val = self.main_app.vmidi.queue_len()
-                self.main_app.vmidi.send_hex_async(vmidi_name, hex_bytes)   # δεν περιμένει το exe
+                if msg_type in ("note_on", "note_off"):
+                    # ποιες νότες ηχούν τώρα σε κάθε virtual port (για το _release_sounding)
+                    _k = (user, stream, vmidi_name, msg.channel, msg.note)
+                    with self._snd_lock:
+                        if msg.type == "note_on" and msg.velocity > 0:
+                            self._sounding[_k] = True
+                        else:
+                            self._sounding.pop(_k, None)
+                if event.get("_rec") is not None:
+                    trk = _RecJoin(event["_rec"], self.exp.log_received)
+                self.main_app.vmidi.send_hex_async(vmidi_name, hex_bytes, trk)   # δεν περιμένει το exe
+                enqueued = True
                 send_ms_val = (time.perf_counter() - _t_send0) * 1000.0     # πλέον = χρόνος εισαγωγής στην ουρά
                 _BgWriter.get().print(f"SEND→BRIDGE port={vmidi_name} hex={hex_bytes} q={bridge_q_val}")
             else:
@@ -3519,9 +3612,15 @@ class RoomWindow(QWidget):
                 rec["send_ms"] = "" if send_ms_val is None else f"{send_ms_val:.3f}"
                 rec["bridge_q"] = bridge_q_val
                 rec["eff_delay_ms"] = f"{max(delay_ms, transit_ms + 2.0) + lateness_ms:.3f}"
-                self.exp.log_received(rec)
             except Exception as e:
                 print("⚠️ experiment log error:", e)
+            if trk is not None and enqueued:
+                trk.part_done()                 # η γραμμή γράφεται όταν τελειώσει και ο worker του bridge
+            else:
+                try:
+                    self.exp.log_received(rec)  # δεν πήγε στο bridge (χωρίς route ή σφάλμα): όπως πριν
+                except Exception as e:
+                    print("⚠️ experiment log error:", e)
 
     @spanned("send_midi_gui")
     def send_midi(self, note, velocity):
@@ -3546,8 +3645,29 @@ class RoomWindow(QWidget):
                           midi_event["timestamp"] - self.server_clock_offset)
         self.log_manager.log("MY_MIDI", f"{self.main_app.username}/gui: {msg_type} note={note} vel={velocity}")
         self.dispatch_midi_event(midi_event)
+    def _release_sounding(self, user=None, stream=None, reason=""):
+        """Στέλνει note_off στα virtual ports για τις νότες που ηχούν αυτή τη στιγμή από έναν χρήστη (και stream, αν δοθεί)·
+        user=None: όλες. Χρειάζεται όταν χάνεται το link, φεύγει/διώχνεται ο χρήστης ή κλείνει το port, γιατί το
+        note_off που θα έρχονταν δεν θα φτάσει ποτέ και η νότα θα έμενε ανοιχτή στο VST."""
+        with self._snd_lock:
+            keys = [k for k in self._sounding
+                    if (user is None or k[0] == user) and (stream is None or k[1] == stream)]
+            for k in keys:
+                del self._sounding[k]
+        vm = getattr(self.main_app, "vmidi", None)
+        if not keys or vm is None:
+            return
+        for (_u, _s, vname, ch, note) in keys:
+            try:
+                vm.send_hex_async(vname, f"{0x80 | (ch & 0x0F):02X} {note & 0x7F:02X} 00")
+            except Exception as e:
+                print("⚠️ release note error:", e)
+        self.log_manager.log("SYSTEM", f"🔕 released {len(keys)} sounding note(s)" + (f" ({reason})" if reason else ""))
+
     def _drop_remote_stream(self, key):
         app = self.main_app
+        self._playout.drop_user(key[0], key[1])             # προγραμματισμένες νότες του stream που δεν πρέπει να παιχτούν πια
+        self._release_sounding(key[0], key[1], "stream closed")   # πριν κλείσει το port (η ουρά του bridge είναι FIFO)
         route = app.routing_config.pop(key, None)
         if route:
             app.close_remote_port(route.get("vmidi"))
@@ -3712,8 +3832,32 @@ class RoomWindow(QWidget):
 
         self.offer_sent = True
 
+    def _release_held_local(self, stream_id=None):
+        """Στέλνει note_off στους άλλους για τις νότες που κρατά ο τοπικός χρήστης (Mute, αποσύνδεση συσκευής),
+        αλλιώς θα ηχούσαν για πάντα στον παραλήπτη. stream_id=None: όλες οι συσκευές."""
+        with self._send_lock:
+            held = [k for k in self._held_local if stream_id is None or k[0] == stream_id]
+            for k in held:
+                self._held_local.discard(k)
+        if not held or not self.main_app.ws:
+            return
+        me = self.main_app.username
+        for sid, ch, note in held:
+            with self._send_lock:
+                self.midi_seq += 1
+                seq = self.midi_seq
+            self.dispatch_midi_event({
+                "user": me, "stream": sid, "seq": seq,
+                "timestamp": time.perf_counter() + self.server_clock_offset,
+                "note": note, "velocity": 0, "type": "note_off", "channel": ch,
+                "room": self.room_name, "tcp_midi": True,
+            })
+        self.log_manager.log("SYSTEM", f"🔕 sent note_off for {len(held)} held note(s)")
+
     def toggle_local_mute(self):
         self.local_mute = not self.local_mute
+        if self.local_mute:
+            self._release_held_local()          # ό,τι κρατιέται τη στιγμή του mute σταματά και στους άλλους
         if self.local_mute and hasattr(self, "piano"):
             self.piano.clear_all()
         state = "🔇 Muted" if self.local_mute else "🔊 Active"

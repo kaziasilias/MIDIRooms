@@ -26,6 +26,8 @@ TAB 2 — MIDI RECORDER:
 import sys
 import time
 import os
+import threading
+import atexit
 import mido
 from mido import Message, MidiFile, MidiTrack, MetaMessage
 from PyQt5 import QtCore, QtGui, QtWidgets
@@ -124,6 +126,23 @@ def set_button_icon(button, shape, color, text):
     button.setIconSize(QtCore.QSize(20, 20))
 
 
+def _set_timer_resolution_1ms():
+    """Windows: ανεβάζει την ανάλυση του system timer από ~15.6 ms σε 1 ms (αλλιώς το sleep/QTimer
+    'κβαντίζεται' στα 15.6 ms και ο Player/Recorder κάνουν σφάλμα χρονισμού ως ~15 ms)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        winmm = ctypes.WinDLL("winmm")
+        if winmm.timeBeginPeriod(1) == 0:
+            atexit.register(lambda: winmm.timeEndPeriod(1))
+    except Exception as e:
+        print("⚠️ timeBeginPeriod failed:", e)
+
+
+_set_timer_resolution_1ms()
+
+
 class MidiPlayerTab(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
@@ -132,6 +151,9 @@ class MidiPlayerTab(QtWidgets.QWidget):
         self.tracks = []                 # λίστα από dicts: {path, events, index, checkbox, ...}
         self.start_time = None
         self.playing = False
+        self._thread = None
+        self._done = False
+        self._merged = []
 
         self._build_ui()
         self.refresh_ports()
@@ -277,49 +299,65 @@ class MidiPlayerTab(QtWidgets.QWidget):
 
         self._total_events = total_events
         self._sent_events = 0
-        self.start_time = time.perf_counter()
+        # όλα τα events όλων των tracks σε μία χρονολογική λίστα (σταθερή ταξινόμηση)
+        self._merged = sorted(
+            ((t, msg) for tr in self.tracks for (t, msg) in tr["events"]),
+            key=lambda e: e[0])
+        self._done = False
+        self.start_time = time.perf_counter() + 0.05      # μικρό pre-roll
         self.playing = True
 
+        # Η αποστολή γίνεται σε ξεχωριστό thread (sleep + spin στο τέλος), όχι από QTimer του GUI
+        self._thread = threading.Thread(target=self._run_player, name="player", daemon=True)
+        self._thread.start()
+
+        # Το QTimer μόνο ενημερώνει την ένδειξη προόδου και εντοπίζει το τέλος
         self.play_timer = QtCore.QTimer()
-        self.play_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.play_timer.timeout.connect(self._tick)
-        self.play_timer.start(1)  # έλεγχος κάθε 1ms
+        self.play_timer.start(100)
 
         self._lock_port_selection(True)
         self.playBtn.setEnabled(False)
         self.stopBtn.setEnabled(True)
         self.statusLabel.setText(f"▶️ Playing {len(self.tracks)} track(s) — {total_events} events")
 
+    def _run_player(self):
+        pc = time.perf_counter
+        t0 = self.start_time
+        port = self.output_port
+        for t, msg in self._merged:
+            target = t0 + t
+            while self.playing:
+                rem = target - pc()
+                if rem <= 0:
+                    break
+                if rem > 0.003:
+                    time.sleep(min(rem - 0.002, 0.05))
+                # τα τελευταία ~2 ms: busy-wait για ακρίβεια
+            if not self.playing:
+                return
+            try:
+                port.send(msg)
+            except Exception as e:
+                print("⚠️ send error:", e)
+            self._sent_events += 1
+        self._done = True
+
     def _tick(self):
         if not self.playing:
             return
-        now = time.perf_counter()
-        elapsed = now - self.start_time
-
-        all_done = True
-        for tr in self.tracks:
-            events = tr["events"]
-            while tr["index"] < len(events) and events[tr["index"]][0] <= elapsed:
-                _, msg = events[tr["index"]]
-                tr["index"] += 1
-                self._sent_events += 1
-                try:
-                    self.output_port.send(msg)
-                except Exception as e:
-                    print("⚠️ send error:", e)
-            if tr["index"] < len(events):
-                all_done = False
-
-        # ένδειξη προόδου
         if self._total_events:
             pct = 100.0 * self._sent_events / self._total_events
             self.statusLabel.setText(f"▶️ {self._sent_events}/{self._total_events} events ({pct:.0f}%)")
-
-        if all_done:
+        if self._done:
             self.stop()
 
     def stop(self):
         self.playing = False
+        th = self._thread
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=1.0)
+        self._thread = None
         if self.play_timer:
             try:
                 self.play_timer.stop()
@@ -437,21 +475,21 @@ class MidiRecorderTab(QtWidgets.QWidget):
         if not port_name:
             self.statusLabel.setText("⚠️ No input port selected")
             return
-        try:
-            self.input_port = mido.open_input(port_name)
-        except Exception as e:
-            self.statusLabel.setText(f"❌ Could not open port: {e}")
-            return
-
         self.recorded = []                         # new recording: start from zero events
         self.countLabel.setText("Events: 0")       # reset the counter shown in the window too
         self.t_press = time.perf_counter()
         self.recording = True
+        try:
+            # callback: το timestamp μπαίνει στο thread του rtmidi τη στιγμή της άφιξης (όχι στο poll του GUI)
+            self.input_port = mido.open_input(port_name, callback=self._on_msg)
+        except Exception as e:
+            self.recording = False
+            self.statusLabel.setText(f"❌ Could not open port: {e}")
+            return
 
         self.poll_timer = QtCore.QTimer()
-        self.poll_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.poll_timer.timeout.connect(self._poll)
-        self.poll_timer.start(1)
+        self.poll_timer.start(100)
 
         self._lock_port_selection(True)
         self.recordBtn.setEnabled(False)
@@ -459,13 +497,13 @@ class MidiRecorderTab(QtWidgets.QWidget):
         zero = "record press" if self.zeroCombo.currentData() == "press" else "first message"
         self.statusLabel.setText(f"⏺️ Recording... (time zero = {zero}, {self.bpmSpin.value():g} BPM)")
 
-    def _poll(self):
-        if not self.recording or not self.input_port:
+    def _on_msg(self, msg):
+        if not self.recording or msg.is_meta:
             return
-        for msg in self.input_port.iter_pending():
-            if msg.is_meta:
-                continue
-            self.recorded.append((time.perf_counter(), msg))
+        self.recorded.append((time.perf_counter(), msg))
+
+    def _poll(self):
+        if self.recording:
             self.countLabel.setText(f"Events: {len(self.recorded)}")
 
     def stop_record(self):

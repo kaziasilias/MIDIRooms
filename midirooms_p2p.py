@@ -709,6 +709,68 @@ class PlayoutThread:
 
 
 
+class CatchUpScheduler:
+    """Υπολογίζει το play_time των απομακρυσμένων νοτών για την επιλογή "Catch-up" (εναλλακτική του adaptive buffer).
+
+    Για κάθε νότα (ανά παίκτη/stream) παίρνει τον μεγαλύτερο από τρεις χρόνους:
+      1) ts + base          : ποτέ πριν τον κανονικό χρόνο (ώρα πατήματος + buffer)
+      2) now + margin       : ποτέ στο παρελθόν· η νότα που δεν πρόλαβε παίζεται μόλις φτάσει
+      3) p_prev + c·(ts − ts_prev) : όσο η προηγούμενη νότα ήταν καθυστερημένη (lag > 0), τα διαστήματα συμπιέζονται με
+         συντελεστή c = max(1/s_max, 1 − lag/τ) ("exp") ή c = 1/s_max ("lin")· αλλιώς μόνο p ≥ p_prev (σειρά)
+    Έτσι: χωρίς καθυστέρηση, p = ts + base (όπως το σταθερό buffer)· όταν μια νότα αργεί, παίζεται αμέσως και οι
+    επόμενες παίζονται πιο πυκνά ώσπου lag <= eps, οπότε επιστρέφουν στον κανονικό χρόνο.
+    lag_i = p_i − (ts_i + base)  και  lag_i = lag_(i−1) − (1 − c)·Δ  όσο ισχύει ο τρίτος όρος.
+    Κατάσταση ανά key = (user, stream). Thread-safe (καλείται από το νήμα λήψης και το κύριο νήμα)."""
+
+    def __init__(self, s_max=2.0, tau_s=0.080, eps_s=0.002, mode="exp", margin_s=0.002):
+        self.s_max = max(1.0, float(s_max))
+        self.tau_s = max(1e-3, float(tau_s))
+        self.eps_s = max(0.0, float(eps_s))
+        self.mode = "lin" if mode == "lin" else "exp"
+        self.margin_s = float(margin_s)
+        self._st = {}                     # key -> (p_prev, ts_prev, lag)
+        self._lk = threading.Lock()
+
+    def reset(self, user=None, stream=None):
+        """Ξεχνά την κατάσταση ενός παίκτη (και stream, αν δοθεί)· user=None: όλων."""
+        with self._lk:
+            if user is None:
+                self._st.clear()
+                return
+            for k in [k for k in self._st if k[0] == user and (stream is None or k[1] == stream)]:
+                del self._st[k]
+
+    def schedule(self, key, ts, base, now):
+        """Επιστρέφει (play_time, case, lag_s). case: "late" (ήρθε μετά τη λήξη του buffer της: ts + base < now),
+        "catchup" (ήρθε εγκαίρως αλλά παίζεται μετά τον κανονικό χρόνο λόγω προηγούμενης καθυστέρησης), "on_time"."""
+        nominal = ts + base
+        with self._lk:
+            p = max(nominal, now + self.margin_s)
+            st = self._st.get(key)
+            if st is not None:
+                p_prev, ts_prev, lag_prev = st
+                if lag_prev > 0.0:
+                    d = max(0.0, ts - ts_prev)
+                    if self.mode == "lin":
+                        c = 1.0 / self.s_max
+                    else:
+                        c = max(1.0 / self.s_max, 1.0 - lag_prev / self.tau_s)
+                    p = max(p, p_prev + c * d)
+                else:
+                    p = max(p, p_prev)          # τουλάχιστον όχι πριν την προηγούμενη νότα
+            lag = p - nominal
+            if lag <= self.eps_s:
+                lag = 0.0
+            self._st[key] = (p, ts, lag)
+        if nominal < now:
+            case = "late"
+        elif lag > 0.0:
+            case = "catchup"
+        else:
+            case = "on_time"
+        return p, case, lag
+
+
 class _BgWriter:
     """Νήμα που κάνει τις αργές δουλειές εξόδου (print στην κονσόλα, εγγραφές και flush σε CSV),
     ώστε να μην τις κάνει το κύριο νήμα (GUI/δίκτυο/αναπαραγωγή). Ό,τι αφορά τα αρχεία περνά από ουρά.
@@ -792,6 +854,9 @@ class ExperimentRecorder:
       send_ms          : διάρκεια της κλήσης προς τη virtual θύρα
       eff_delay_ms     : max(delay, transit + 2) + lateness
       adaptive, server_offset_ms, server_jitter_ms
+      catchup          : 1 αν ήταν ενεργή η επιλογή Catch-up (τότε το delay_ms = play_time − sender_ts, η καθυστέρηση που εφαρμόστηκε)
+      cu_case          : on_time (ts + buffer) / late (ήρθε μετά τη λήξη του buffer της) / catchup (εγκαίρως, αλλά μετά τον κανονικό χρόνο λόγω προηγούμενης καθυστέρησης)
+      cu_lag_ms        : play_time − (sender_ts + buffer), δηλαδή πόσο πίσω από τον κανονικό χρόνο παίχτηκε (0 = στην ώρα της)
       offset_src       : p2p (offset από το link με τον αποστολέα) / server (offset από τον server) / none
       peer_offset_ms   : offset peer − εγώ (ms) που χρησιμοποιήθηκε όταν offset_src = p2p
       peer_rtt_ms      : RTT (ms) του δείγματος συγχρονισμού από το οποίο βγήκε το peer_offset_ms· το σφάλμα του offset
@@ -817,7 +882,8 @@ class ExperimentRecorder:
                  "adaptive", "server_offset_ms", "server_jitter_ms", "status", "via",
                  "offset_src", "peer_offset_ms", "loop_lag_ms", "bridge_q",
                  "sock_arrival_s", "net_os_ms", "app_ms", "peer_rtt_ms",
-                 "bridge_wait_ms", "bridge_send_ms", "bridge_done_s", "bridge_ok", "eff_delay_bridge_ms"]
+                 "bridge_wait_ms", "bridge_send_ms", "bridge_done_s", "bridge_ok", "eff_delay_bridge_ms",
+                 "catchup", "cu_case", "cu_lag_ms"]
     SENT_COLS = ["seq", "stream", "type", "ch", "note", "vel", "send_ts_s", "input_ts", "cb_ts", "done_ts"]
 
     def __init__(self):
@@ -1061,6 +1127,11 @@ PLAYBACK_FROM_PRESS_TS = True   # True: ο παραλήπτης παίζει μ�
 ADAPTIVE_BUFFER = True      # leaky max: το buffer ανεβαίνει όταν μια νότα έρθει αργά και χαλαρώνει σιγά-σιγά
 RELAX_MS_PER_S = 10         # πόσα ms/δευτερόλεπτο "χαλαρώνει" το επιπλέον buffer (πρέπει να είναι << 1000)
 MAX_EXTRA_MS = 40           # ανώτατο επιπλέον buffer πάνω από τη βάση
+CATCHUP_BUFFER = False      # True: catch-up αντί για adaptive (αργοπορημένες νότες παίζονται με συμπιεσμένα διαστήματα, μέχρι να καλυφθεί η καθυστέρηση)
+CATCHUP_S_MAX = 2.0         # μέγιστη ταχύτητα catch-up (2.0 = x2, δηλαδή τα διαστήματα μειώνονται στο μισό)
+CATCHUP_TAU_MS = 80.0       # σταθερά χρόνου της εκθετικής επιστροφής στο κανονικό τέμπο (CATCHUP_MODE = "exp")
+CATCHUP_EPS_MS = 2.0        # όταν η εναπομένουσα καθυστέρηση πέσει κάτω από αυτό, θεωρείται καλυμμένη (η εκθετική δεν φτάνει ποτέ ακριβώς στο 0)
+CATCHUP_MODE = "exp"        # "exp": ταχύτητα που αποσβένει εκθετικά · "lin": σταθερή ταχύτητα CATCHUP_S_MAX μέχρι να καλυφθεί η καθυστέρηση
 SYNC_RECENT = 20           # στατιστικά latency για τα τελευταία 20 sync (~1 λεπτό)
 SYNC_WINDOW = 8            # πόσα sync (×3 s) κοιτάμε για το δείγμα με το μικρότερο RTT
 
@@ -2117,6 +2188,7 @@ class RoomWindow(QWidget):
         self._set_user_addr(peer.user, None)
         if P2P_STRICT:      # τα pending events πετιούνται: ένα note_off τους δεν θα φτάσει, άρα οι νότες του peer σταματούν
             self._playout.drop_user(peer.user)
+            self._catchup.reset(peer.user)
             self._release_sounding(peer.user, reason="P2P link lost")
         info = peer.link.break_info if peer.link is not None and peer.link.break_info else {}
         fmt = lambda v: "-" if v is None else f"{v:.0f}"
@@ -2143,6 +2215,7 @@ class RoomWindow(QWidget):
         self._set_user_addr(peer.user, None)
         if P2P_STRICT and was_up:       # χάθηκε link που δούλευε: οι νότες του peer δεν θα πάρουν ποτέ το note_off τους
             self._playout.drop_user(peer.user)
+            self._catchup.reset(peer.user)
             self._release_sounding(peer.user, reason="P2P link lost")
         self.log_manager.log("SYSTEM", f"↪️ P2P with {peer.user} not available ({reason}) — " + ("waiting for P2P (retrying)" if P2P_STRICT else "using the server relay"))
         self._p2p_drop_pc(peer)
@@ -2851,6 +2924,7 @@ class RoomWindow(QWidget):
             self._sender_stop = True
             _input_wake.set()
             self._playout.stop()
+            self._catchup.reset()
             self._release_sounding(reason="leave")      # όσες νότες άλλων ηχούν ακόμα στα virtual ports
         except Exception:
             pass
@@ -3377,14 +3451,32 @@ class RoomWindow(QWidget):
         """Slider για τη βάση του buffer + checkbox για το adaptive (leaky max)."""
         self.buffer_base_s = BUFFER_MS / 1000.0
         self.buffer_extra_s = 0.0
-        self.adaptive_buffer = ADAPTIVE_BUFFER
+        self.catchup_buffer = CATCHUP_BUFFER
+        self.adaptive_buffer = ADAPTIVE_BUFFER and not CATCHUP_BUFFER      # catch-up και adaptive είναι αμοιβαία αποκλειόμενα
         self._extra_last_ts = time.perf_counter()
+        self._catchup = CatchUpScheduler(CATCHUP_S_MAX, CATCHUP_TAU_MS / 1000.0, CATCHUP_EPS_MS / 1000.0, CATCHUP_MODE)
+        self._cu_used = False
+        self._cu_case = ""
+        self._cu_lag_s = 0.0
+        self._last_applied_delay_s = self.buffer_base_s
 
         # τα widgets (label, slider, checkboxes) ορίζονται στο roomform.ui· εδώ μπαίνουν μόνο οι τιμές από τις σταθερές
         self.ui.bufferLabel.setText(f"Buffer: {BUFFER_MS} ms")
         self.ui.bufferSlider.setRange(BUFFER_MIN_MS, BUFFER_MAX_MS)
         self.ui.bufferSlider.setValue(BUFFER_MS)
         self.ui.adaptiveCheck.setChecked(self.adaptive_buffer)
+        # νέο checkbox "Catch-up", δίπλα στο Adaptive (φτιάχνεται εδώ, δεν χρειάζεται αλλαγή στο roomform.ui)
+        self.ui.catchupCheck = QtWidgets.QCheckBox("Catch-up", self)
+        self.ui.catchupCheck.setToolTip("Όταν μια νότα αργεί, παίζεται μόλις φτάσει και οι επόμενες που καθυστέρησαν παίζονται με "
+                                        "συμπιεσμένα διαστήματα (x2 στην αρχή, ομαλά πιο αργά) ώσπου να επιστρέψουν στον κανονικό χρόνο· "
+                                        "δεν συνδυάζεται με το Adaptive")
+        self.ui.catchupCheck.setChecked(self.catchup_buffer)
+        try:
+            _lay = self.ui.horizontalLayout
+            _lay.insertWidget(_lay.indexOf(self.ui.adaptiveCheck) + 1, self.ui.catchupCheck)
+        except Exception as e:
+            print("⚠️ catchupCheck layout error:", e)
+            self.ui.catchupCheck.hide()
 
         # Καταγραφή μετρήσεων: ένα ζευγάρι CSV (RECEIVED + SENT) ανά Start/Stop
         self.exp = ExperimentRecorder()
@@ -3395,6 +3487,7 @@ class RoomWindow(QWidget):
 
         self.ui.bufferSlider.valueChanged.connect(self._on_buffer_slider)
         self.ui.adaptiveCheck.toggled.connect(self._on_adaptive_toggled)
+        self.ui.catchupCheck.toggled.connect(self._on_catchup_toggled)
 
         self.buffer_label_timer = QtCore.QTimer(self)
         self.buffer_label_timer.timeout.connect(self._refresh_buffer_label)
@@ -3402,7 +3495,9 @@ class RoomWindow(QWidget):
 
     def _on_record_csv_toggled(self, checked):
         if checked:
-            if self.adaptive_buffer:
+            if self.catchup_buffer:
+                tag = f"catchup{CATCHUP_MODE}{int(round(self.buffer_base_s * 1000))}"
+            elif self.adaptive_buffer:
                 tag = f"adaptive{int(round(self.buffer_base_s * 1000))}"
             else:
                 tag = f"fixed{int(round(self.buffer_base_s * 1000))}"
@@ -3420,6 +3515,19 @@ class RoomWindow(QWidget):
         self.adaptive_buffer = bool(checked)
         if not checked:
             self.buffer_extra_s = 0.0
+        if checked and self.catchup_buffer:
+            self.ui.catchupCheck.setChecked(False)          # αμοιβαία αποκλειόμενα
+        self._refresh_buffer_label()
+
+    def _on_catchup_toggled(self, checked):
+        with self._sched_lock:
+            self.catchup_buffer = bool(checked)
+            self._catchup.reset()
+            if checked:
+                self.adaptive_buffer = False
+                self.buffer_extra_s = 0.0
+        if checked and self.ui.adaptiveCheck.isChecked():
+            self.ui.adaptiveCheck.setChecked(False)         # αμοιβαία αποκλειόμενα
         self._refresh_buffer_label()
 
     @spanned("buffer_label")
@@ -3428,7 +3536,7 @@ class RoomWindow(QWidget):
         extra = int(round(self.buffer_extra_s * 1000))
         self.ui.bufferLabel.setText(f"Buffer: {base} ms" + (f" (+{extra})" if extra > 0 else ""))
 
-    def _compute_play_time(self, sender_ts_local):
+    def _compute_play_time(self, sender_ts_local, key=None):
         """Υπολογίζει το play_time: βάση + επιπλέον buffer (leaky max).
         Αν η νότα έρθει αργά, το επιπλέον buffer ανεβαίνει όσο χρειάζεται ώστε οι επόμενες
         να προλαβαίνουν· όταν δεν υπάρχουν αργές νότες, χαλαρώνει με RELAX_MS_PER_S ms/s."""
@@ -3436,6 +3544,15 @@ class RoomWindow(QWidget):
         self._last_arrival = now            # για το experiment CSV (στιγμή άφιξης του μηνύματος)
         dt = max(0.0, now - self._extra_last_ts)
         self._extra_last_ts = now
+
+        self._cu_used = False
+        if self.catchup_buffer and key is not None and self.server_clock_offset != 0.0:
+            play_time, self._cu_case, self._cu_lag_s = self._catchup.schedule(key, sender_ts_local, self.buffer_base_s, now)
+            self._cu_used = True
+            self._last_pre_delay_s = self.buffer_base_s
+            self._last_late = (sender_ts_local + self.buffer_base_s) < (now + 0.002)
+            self._last_applied_delay_s = play_time - sender_ts_local
+            return play_time
 
         if not self.adaptive_buffer or self.server_clock_offset == 0.0:
             # χωρίς adaptive (ή χωρίς ολοκληρωμένο clock sync): μόνο η βάση
@@ -3474,7 +3591,7 @@ class RoomWindow(QWidget):
             with self._sched_lock:
                 sender_ts_server = data.get("timestamp", time.perf_counter())
                 sender_ts_local, off_src = self._sender_ts_local(data, sender_ts_server)
-                play_time = self._compute_play_time(sender_ts_local)
+                play_time = self._compute_play_time(sender_ts_local, (user, stream))
             self._playout.put({
                 "play_time": play_time, "user": user, "stream": stream,
                 "type": msg_type, "channel": ch, "params": params,
@@ -3489,12 +3606,13 @@ class RoomWindow(QWidget):
         with self._sched_lock:
             sender_ts_server = data.get("timestamp", time.perf_counter())
             sender_ts_local, off_src = self._sender_ts_local(data, sender_ts_server)
-            play_time = self._compute_play_time(sender_ts_local)
+            play_time = self._compute_play_time(sender_ts_local, (user, stream))
             exp_rec = None
             if self.exp.active:
                 arrival = self._last_arrival
                 transit_ms = (arrival - sender_ts_local) * 1000.0
-                delay_ms = (self.buffer_base_s + self.buffer_extra_s) * 1000.0     # buffer που εφαρμόστηκε (μετά την ανύψωση)
+                delay_ms = (self._last_applied_delay_s if self._cu_used else
+                            (self.buffer_base_s + self.buffer_extra_s)) * 1000.0     # buffer που εφαρμόστηκε (μετά την ανύψωση / catch-up)
                 pre_delay_ms = self._last_pre_delay_s * 1000.0                    # buffer πριν την ανύψωση
                 exp_rec = {
                     "late": int(pre_delay_ms - transit_ms < 0),     # ορισμός της εργασίας: late όταν slack_ms < 0 (το περιθώριο 2 ms του play_time δεν μετρά)
@@ -3508,6 +3626,9 @@ class RoomWindow(QWidget):
                     "slack_ms": f"{pre_delay_ms - transit_ms:.3f}",
                     "play_time_s": f"{play_time:.6f}",
                     "adaptive": int(self.adaptive_buffer),
+                    "catchup": int(self._cu_used),
+                    "cu_case": self._cu_case if self._cu_used else "",
+                    "cu_lag_ms": f"{self._cu_lag_s * 1000.0:.1f}" if self._cu_used else "",
                     "server_offset_ms": f"{self.server_clock_offset * 1000.0:.2f}",
                     "server_jitter_ms": f"{self.peer_jitter.get('_server', 0.0) * 1000.0:.2f}",
                     "status": "nosync" if off_src == "none" else "ok",
@@ -3666,6 +3787,7 @@ class RoomWindow(QWidget):
 
     def _drop_remote_stream(self, key):
         app = self.main_app
+        self._catchup.reset(key[0], key[1])
         self._playout.drop_user(key[0], key[1])             # προγραμματισμένες νότες του stream που δεν πρέπει να παιχτούν πια
         self._release_sounding(key[0], key[1], "stream closed")   # πριν κλείσει το port (η ουρά του bridge είναι FIFO)
         route = app.routing_config.pop(key, None)
